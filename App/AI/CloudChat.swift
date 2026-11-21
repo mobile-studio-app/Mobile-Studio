@@ -171,25 +171,43 @@ enum CloudChat {
             if provider == .openrouter { request.setValue("Mobile Studio", forHTTPHeaderField: "X-Title") }
             // OpenAI's newer models take max_completion_tokens; other servers know max_tokens.
             body[provider == .openai ? "max_completion_tokens" : "max_tokens"] = maxTokens
-            body["messages"] = messages.map { ["role": $0.role, "content": $0.content] }
+            body["messages"] = messages.map { m -> [String: Any] in
+                guard !m.images.isEmpty else { return ["role": m.role, "content": m.content] }
+                // Images as data URLs beside the text (OpenAI's format, which OpenRouter and most servers take).
+                let images = m.images.map { ["type": "image_url", "image_url": ["url": "data:\(mimeType($0));base64,\($0.base64EncodedString())"]] as [String: Any] }
+                return ["role": m.role, "content": [["type": "text", "text": m.content] as [String: Any]] + images]
+            }
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
     }
 
     /// Anthropic's messages alternate, starting with the user's: neighbours with the same role join.
-    private static func alternating(_ messages: [ChatMessage]) -> [[String: String]] {
-        var out: [[String: String]] = []
+    /// A message with images has content blocks, the images before its text.
+    private static func alternating(_ messages: [ChatMessage]) -> [[String: Any]] {
+        var turns: [(role: String, text: String, images: [Data])] = []
         for m in messages {
             let role = m.role == "assistant" ? "assistant" : "user"
-            if out.isEmpty && role == "assistant" { out.append(["role": "user", "content": "(The conversation so far.)"]) }
-            if let last = out.last, last["role"] == role {
-                out[out.count - 1]["content"] = (last["content"] ?? "") + "\n\n" + m.content
+            if turns.isEmpty && role == "assistant" { turns.append(("user", "(The conversation so far.)", [])) }
+            if let last = turns.last, last.role == role {
+                turns[turns.count - 1].text += "\n\n" + m.content
+                turns[turns.count - 1].images += m.images
             } else {
-                out.append(["role": role, "content": m.content])
+                turns.append((role, m.content, m.images))
             }
         }
-        return out
+        return turns.map { turn -> [String: Any] in
+            guard !turn.images.isEmpty else { return ["role": turn.role, "content": turn.text] }
+            let images = turn.images.map { image -> [String: Any] in
+                ["type": "image", "source": ["type": "base64", "media_type": mimeType(image), "data": image.base64EncodedString()]]
+            }
+            return ["role": turn.role, "content": images + [["type": "text", "text": turn.text]]]
+        }
+    }
+
+    /// An image's type, from its first bytes: PNG, else JPEG.
+    private static func mimeType(_ image: Data) -> String {
+        image.starts(with: [0x89, 0x50, 0x4E, 0x47]) ? "image/png" : "image/jpeg"
     }
 
     private static func delta(_ provider: CloudProvider, _ json: [String: Any]) -> String? {

@@ -8,6 +8,9 @@ struct ChatMessage {
     let role: String
     let content: String
     var keep = false
+    /// Images that go with it (JPEG or PNG): a screenshot of the game, which a cloud model is sent
+    /// itself (local models are told what it shows instead; AIChatService.describe).
+    var images: [Data] = []
 }
 
 /// An answer, with how much of the context its prompt took and how many old turns had to be left
@@ -220,19 +223,7 @@ final class AIChatService {
             return completion(.failure(Self.error("\(model.name) needs about \(gb(sizes.first?.bytes ?? model.bytes)), but iOS lets Mobile Studio use "
                 + "\(gb(Int64(Double(memoryForChat) * 0.9))) right now. Pick a smaller model, or close other apps and try again.")))
         }
-        // The suggestions model makes way while chatting.
-        AICompletionService.shared.unload()
-        // One engine per model: a smaller request uses a bigger loaded context; a bigger one (or a
-        // new cache precision) reloads it.
-        let size = effectiveContext(for: model, wanted: contextSize ?? AppSettings.shared.chatContextSize)
-        let bits = AppSettings.shared.chatKVBits
-        let draft = fasterAnswersDraft(for: model, context: size)
-        if (engines[model.id]?.contextSize ?? 0) < size || engines[model.id]?.kvBits != bits || engines[model.id]?.draftModel?.id != draft?.id {
-            engines[model.id]?.saveState()
-            engines[model.id] = nil
-            engines[model.id] = LlamaChatEngine(model: model, contextSize: size, kvBits: bits, draft: draft)
-        }
-        guard let engine = engines[model.id] else { return }
+        let engine = self.engine(for: model, contextSize: contextSize)
         let cancel = CompletionCancel()
         cancels[id] = cancel
         engine.respond(messages, maxTokens: maxTokens, thinking: thinking, stop: stop, cancel: cancel, onText: { text in
@@ -243,6 +234,80 @@ final class AIChatService {
                 completion(result)
             }
         })
+    }
+
+    /// The engine for `model`. One per model: a smaller request uses a bigger loaded context; a
+    /// bigger one (or a new cache precision, or Faster answers turned on or off) reloads it. The
+    /// suggestions model makes way while chatting.
+    private func engine(for model: LocalModel, contextSize: Int?) -> LlamaChatEngine {
+        AICompletionService.shared.unload()
+        let size = effectiveContext(for: model, wanted: contextSize ?? AppSettings.shared.chatContextSize)
+        let bits = AppSettings.shared.chatKVBits
+        let draft = fasterAnswersDraft(for: model, context: size)
+        if let engine = engines[model.id], engine.contextSize >= size, engine.kvBits == bits, engine.draftModel?.id == draft?.id {
+            return engine
+        }
+        engines[model.id]?.saveState()
+        engines[model.id] = nil
+        let engine = LlamaChatEngine(model: model, contextSize: size, kvBits: bits, draft: draft)
+        engines[model.id] = engine
+        return engine
+    }
+
+    // MARK: - Vision
+
+    /// The Chat model's vision encoder, when it has one.
+    private func visionEncoder(for model: LocalModel) -> LocalModel? {
+        model.vision.flatMap(AIModelChoice.init(rawValue:)).flatMap(AIModelCatalog.model(for:))
+    }
+
+    /// Vision for the Chat panel: "cloud" (sees images itself), "unavailable" (no vision encoder),
+    /// "off", "download", "downloading" or "on".
+    func visionState(for choice: AIModelChoice) -> String {
+        if CloudProvider.from(choice) != nil { return "cloud" }
+        guard let model = AIModelCatalog.model(for: choice), let encoder = visionEncoder(for: model) else { return "unavailable" }
+        guard AppSettings.shared.chatVision else { return "off" }
+        switch ModelDownloadManager.shared.state(for: encoder) {
+        case .downloading, .verifying: return "downloading"
+        case .downloaded: return "on"
+        default: return "download"
+        }
+    }
+
+    /// Vision turned on: the Chat model's encoder downloads if it isn't here.
+    func visionTurnedOn() {
+        guard let model = AIModelCatalog.model(for: AppSettings.shared.chatModel), let encoder = visionEncoder(for: model),
+              !encoder.isDownloaded, encoder.isSupported else { return }
+        ModelDownloadManager.shared.download(encoder)
+    }
+
+    /// What an image shows, answering `question`, from the Chat model with its vision encoder (the
+    /// agent's look_at_game with a local model; a cloud model is sent the image itself). On the main
+    /// queue: the description, or why it couldn't.
+    func describe(_ image: Data, question: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let choice = AppSettings.shared.chatModel
+        guard let model = AIModelCatalog.model(for: choice), model.isDownloaded else {
+            return completion(.failure(Self.error("Seeing the game needs Standard or Smart (or a cloud model) as the Chat model.")))
+        }
+        guard let encoder = visionEncoder(for: model) else {
+            return completion(.failure(Self.error("\(model.tier?.name ?? model.name) can't see images: Standard, Smart and cloud models can.")))
+        }
+        guard AppSettings.shared.chatVision else {
+            return completion(.failure(Self.error("Seeing the game is off: the user can turn on Vision in the chat's settings (a \(encoder.sizeText) download).")))
+        }
+        guard encoder.isDownloaded else {
+            return completion(.failure(Self.error("\(encoder.name) is still downloading (\(encoder.sizeText)); seeing the game works once it's here.")))
+        }
+        let engine = self.engine(for: model, contextSize: nil)
+        let cancel = CompletionCancel()
+        cancels["describe"]?.cancel()
+        cancels["describe"] = cancel
+        engine.describe(image, question: question, encoder: encoder, cancel: cancel) { [weak self] result in
+            DispatchQueue.main.async {
+                if self?.cancels["describe"] === cancel { self?.cancels["describe"] = nil }
+                completion(result)
+            }
+        }
     }
 
     /// Faster answers' draft model for `model`: when the setting is on, the model has one, it's
@@ -343,6 +408,89 @@ final class LlamaChatEngine {
     private func saveSnapshot() {
         guard snapshots, !snapshot.isEmpty else { return }
         ContextCache.shared.saveState(stateKey, tokens: snapshotTokens, data: snapshot)
+    }
+
+    /// What `image` shows, answering `question`: the model with its vision encoder (`encoder`'s
+    /// mmproj file, llama.cpp's mtmd), in a small context of its own so the conversation's cache
+    /// stays as it is. Both are freed after.
+    func describe(_ image: Data, question: String, encoder: LocalModel, cancel: CompletionCancel,
+                  completion: @escaping (Result<String, Error>) -> Void) {
+        queue.async {
+            completion(Result { try self.see(image, question: question, encoder: encoder, cancel: cancel) })
+        }
+    }
+
+    private func see(_ image: Data, question: String, encoder: LocalModel, cancel: CompletionCancel) throws -> String {
+        try loadIfNeeded()
+        guard let llamaModel, let vocab else { throw Self.error("\(model.name) isn't loaded.") }
+        // The encoder and its context beside the model, or say what's missing.
+        let needed = encoder.bytes + 400_000_000
+        let free = Int64(os_proc_available_memory())
+        guard free > needed else {
+            throw Self.error(String(format: "Seeing the game needs about %.1f GB more memory than is free beside %@. A smaller context, closing other apps, or a cloud model helps.",
+                                    Double(needed - free) / 1e9, model.name))
+        }
+        let threads = Int32(max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2)))
+        var visionParams = mtmd_context_params_default()
+        visionParams.use_gpu = true
+        visionParams.print_timings = false
+        visionParams.warmup = false
+        visionParams.n_threads = threads
+        visionParams.image_max_tokens = 1024
+        guard let vision = encoder.localURL.path.withCString({ mtmd_init_from_file($0, llamaModel, visionParams) }) else {
+            throw Self.error("\(encoder.name) couldn't be loaded. Try turning Vision off and on to download it again.")
+        }
+        defer { mtmd_free(vision) }
+        var contextParams = llama_context_default_params()
+        contextParams.n_ctx = 4096
+        contextParams.n_batch = 1024
+        contextParams.n_ubatch = 1024
+        contextParams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        contextParams.type_k = GGML_TYPE_Q8_0
+        contextParams.type_v = GGML_TYPE_Q8_0
+        contextParams.n_threads = threads
+        contextParams.n_threads_batch = threads
+        guard let ctx = llama_init_from_model(llamaModel, contextParams) else { throw Self.error("Not enough memory to look at the image.") }
+        defer { llama_free(ctx) }
+
+        let wrapper = image.withUnsafeBytes { bytes in
+            mtmd_helper_bitmap_init_from_buf(vision, bytes.bindMemory(to: UInt8.self).baseAddress, image.count, false, mtmd_helper_init_opt_default())
+        }
+        guard let bitmap = wrapper.bitmap else { throw Self.error("The screenshot couldn't be read.") }
+        defer { mtmd_bitmap_free(bitmap) }
+        let marker = String(cString: mtmd_default_marker())
+        let prompt = format([
+            ChatMessage(role: "system", content: "You describe screenshots of games and apps precisely, for a coding agent that can't see them."),
+            ChatMessage(role: "user", content: "\(marker)\n\(question)"),
+        ], thinking: false)
+        guard let chunks = mtmd_input_chunks_init() else { throw Self.error("The screenshot couldn't be read.") }
+        defer { mtmd_input_chunks_free(chunks) }
+        let tokenized = prompt.withCString { text -> Int32 in
+            var input = mtmd_input_text(text: text, text_len: strlen(text), add_special: true, parse_special: true)
+            var bitmaps: [OpaquePointer?] = [bitmap]
+            return mtmd_tokenize(vision, chunks, &input, &bitmaps, 1)
+        }
+        guard tokenized == 0 else { throw Self.error("The screenshot couldn't be read (\(tokenized)).") }
+        if cancel.isCancelled { return "" }
+        var past: llama_pos = 0
+        guard mtmd_helper_eval_chunks(vision, ctx, chunks, 0, 0, 1024, true, &past) == 0 else {
+            throw Self.error("\(model.name) couldn't look at the screenshot.")
+        }
+
+        // Greedy: a description, not a story.
+        let sampler = llama_sampler_init_greedy()
+        defer { llama_sampler_free(sampler) }
+        var output: [UInt8] = []
+        for _ in 0..<600 {
+            if cancel.isCancelled { break }
+            var token = llama_sampler_sample(sampler, ctx, -1)
+            if llama_vocab_is_eog(vocab, token) { break }
+            output += piece(token)
+            guard llama_decode(ctx, llama_batch_get_one(&token, 1)) == 0 else { break }
+        }
+        var text = shown(output)
+        if let end = text.range(of: "</think>") { text = String(text[end.upperBound...]) }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func respond(_ messages: [ChatMessage], maxTokens: Int, thinking: Bool = false, stop: [String] = [], cancel: CompletionCancel,

@@ -156,6 +156,20 @@ const TOOLS = [
   { name: 'load_memory', kind: 'recall', params: [param('id', 'string', ['memory', 'memory_id', 'name']), optional('part', 'int', ['page', 'section'])],
     help: 'loads a memory into your context (a long one in parts, each saying how to go on).' },
   { name: 'forget', kind: 'memory', params: [param('id', 'string', ['memory', 'memory_id'])], help: 'deletes a memory that\'s wrong or no longer true.' },
+
+  // The running game (a LÖVE game; GameAgent.swift and duocode_hooks.lua do it).
+  { name: 'look_at_game', kind: 'game', params: [optional('question', 'string', ['ask', 'about', 'prompt'])],
+    help: 'a screenshot of the running game: you see it (a smaller model is told what it shows, answering question). It says the game\'s '
+      + 'size, which game_input\'s x and y use (0,0 is the top left). Start the game first: run_program with keep_running true.' },
+  { name: 'game_input', kind: 'game', params: [param('action', 'string', ['type', 'input', 'do', 'kind']), optional('key', 'string', ['keys']),
+    optional('text', 'text'), optional('x', 'number'), optional('y', 'number'), optional('to_x', 'number', ['tox', 'x2', 'end_x']),
+    optional('to_y', 'number', ['toy', 'y2', 'end_y']), optional('button', 'string', ['btn']), optional('stick', 'string', ['axis', 'trigger']),
+    optional('state', 'string', ['mode', 'phase']), optional('seconds', 'number', ['duration', 'hold', 'time', 'for'])],
+  help: 'plays the running game, returning when the input is done. action is one of: key (key: space, return, escape, left, a, lshift, …; '
+    + 'held seconds, or state down or up to hold or let go), text (typed text), tap (x, y; held seconds), drag (x, y to to_x, to_y over '
+    + 'seconds), move, touch_down, touch_up (x, y), gamepad (button: a, b, x, y, start, back, dpup, dpdown, dpleft, dpright, leftshoulder, '
+    + 'rightshoulder; seconds, or state), stick (stick left or right with x and y from -1 to 1, or triggerleft or triggerright with x from '
+    + '0 to 1; held seconds), wait (seconds), release_all (lets go of everything held).' },
 ];
 const TOOL = Object.fromEntries(TOOLS.map((t) => [t.name, t]));
 
@@ -179,6 +193,7 @@ function toolHelp(subagent) {
     ...group('Changing files (each change shows the changed lines with their new numbers):', ['edit', 'delete']),
     ...group('Running:', ['run', 'delegate']),
     ...group('Long-term memory (this project\'s, kept across chats):', ['memory', 'recall']),
+    ...group('Playing the game (a LÖVE game it runs):', ['game']),
     ...(subagent ? [] : [
       'Look before you change anything: read a file before you edit it. For small changes use edit_file, or the line tools with line numbers from your '
         + 'latest read; use write_file for new files and rewrites, and write a long file in parts (write_file, then append_file). After changing code, '
@@ -191,6 +206,7 @@ function toolHelp(subagent) {
 
 let projectList = [];   // the project's files, refreshed before each question
 let memoryNotes = [];   // the project's notes in long-term memory ({ id, title }), refreshed before each question
+let pendingImages = [];  // screenshots from this step's look_at_game, for its tool results
 
 function systemPrompt() {
   if (!canAgent()) {
@@ -288,7 +304,9 @@ function allowedWithoutAsking(call) {
   const mode = settings.mode;
   if (mode === 'turbo') return true;
   const kind = TOOL[call.tool] && TOOL[call.tool].kind;
-  if (kind === 'edit') return mode !== 'manual';
+  // Looking at the game changes nothing; playing it only touches the game, not the project.
+  if (call.tool === 'look_at_game') return true;
+  if (kind === 'edit' || kind === 'game') return mode !== 'manual';
   if (call.tool === 'run_command') return mode === 'auto' && !RISKY.test(String(call.command || ''));
   if (call.tool === 'run_program') return mode === 'auto';
   // Deleting asks, but in Turbo.
@@ -699,6 +717,40 @@ async function runTool(call, { subagent = false } = {}) {
         },
       };
     }
+    // The running game.
+    if (t === 'look_at_game') {
+      const shot = await api.native({ cmd: 'game', op: 'look' });
+      if (!shot || shot.error) return { summary: 'Look at the game (failed)', output: `Error: ${shot ? shot.error : 'no screenshot'}` };
+      const w = Math.round(shot.width), h = Math.round(shot.height);
+      const size = `The game is ${w}×${h}: game_input's x and y go from 0,0 at the top left to ${w},${h}.`;
+      // A cloud model sees the screenshot itself; a local one is told what it shows.
+      if (modelInfo(settings.selected).cloud) {
+        pendingImages.push(shot.image);
+        return { summary: 'Looked at the game', output: `The screenshot is attached. ${size}`, image: shot.image };
+      }
+      const question = call.question
+        || 'Describe the screenshot for someone who can\'t see it: what is on screen and where (as fractions of the width and height), any text, the score and what state the game seems to be in.';
+      try {
+        const seen = await api.native({ cmd: 'aiDescribe', image: shot.image, question });
+        return { summary: 'Looked at the game', output: `${size}\nWhat the screenshot shows: ${seen}`, image: shot.image };
+      } catch (e) {
+        return { summary: 'Look at the game (failed)', output: `Error: ${e && e.message ? e.message : e}`, image: shot.image };
+      }
+    }
+    if (t === 'game_input') {
+      const input = gameInput(call);
+      if (input.error) return { summary: 'Game input (failed)', output: `Error: ${input.error}` };
+      const what = `${call.action}${call.key ? ' ' + call.key : call.button ? ' ' + call.button : call.x != null ? ` ${call.x},${call.y}` : ''}`;
+      return {
+        summary: `Game: ${what}`, ask: `Send ${what} to the game?`,
+        apply: async () => {
+          const done = await api.native({ cmd: 'game', op: 'input', input });
+          if (done && done.error) throw new Error(done.error);
+          return `Done: ${what}.`;
+        },
+      };
+    }
+
     // Long-term memory.
     if (t === 'remember') {
       const saved = await api.native({ cmd: 'memory', op: 'save', kind: 'note', title: call.title, text: String(call.content || '') });
@@ -736,6 +788,51 @@ async function runTool(call, { subagent = false } = {}) {
     return { summary: t, output: `Error: there's no tool called ${t}.` };
   } catch (e) {
     return { summary: `${t} (failed)`, output: `Error: ${e && e.message ? e.message : e}` };
+  }
+}
+
+// Names models give keys, as LÖVE calls them.
+const KEY_NAMES = { enter: 'return', esc: 'escape', spacebar: 'space', ' ': 'space', arrowleft: 'left', arrowright: 'right', arrowup: 'up', arrowdown: 'down',
+  'left arrow': 'left', 'right arrow': 'right', 'up arrow': 'up', 'down arrow': 'down', shift: 'lshift', ctrl: 'lctrl', control: 'lctrl', alt: 'lalt',
+  option: 'lalt', cmd: 'lgui', command: 'lgui', del: 'delete', bksp: 'backspace' };
+
+/** game_input's call as GameAgent's command ({ op, ... }), or { error }. */
+function gameInput(call) {
+  const action = String(call.action || '').toLowerCase().replace(/[\s-]+/g, '_');
+  const state = String(call.state || 'press').toLowerCase();
+  const hold = state === 'down' || state === 'up' ? state : 'press';
+  const at = () => (call.x == null || call.y == null ? null : { x: Number(call.x), y: Number(call.y) });
+  const seconds = call.seconds != null ? { seconds: Math.min(30, Math.max(0, Number(call.seconds))) } : {};
+  switch (action) {
+    case 'key': case 'press': case 'keypress': {
+      if (!call.key) return { error: 'key needs a key, like space or left.' };
+      const key = String(call.key).trim().toLowerCase();
+      return { op: 'key', key: KEY_NAMES[key] || key, action: hold, ...seconds };
+    }
+    case 'text': case 'type':
+      return call.text ? { op: 'text', text: String(call.text) } : { error: 'text needs text.' };
+    case 'tap': case 'click': case 'touch': case 'move': case 'touch_down': case 'touch_up': {
+      const p = at();
+      if (!p) return { error: `${action} needs x and y, in the game's coordinates (look_at_game says its size).` };
+      const pointerAction = { move: 'move', touch_down: 'press', touch_up: 'release' }[action] || 'tap';
+      return { op: 'pointer', ...p, action: pointerAction, ...seconds };
+    }
+    case 'drag': case 'swipe': {
+      const p = at();
+      if (!p || call.to_x == null || call.to_y == null) return { error: 'drag needs x, y, to_x and to_y.' };
+      return { op: 'drag', ...p, toX: Number(call.to_x), toY: Number(call.to_y), ...seconds };
+    }
+    case 'gamepad': case 'button':
+      if (!call.button) return { error: 'gamepad needs a button, like a or start.' };
+      return { op: 'gamepad', button: String(call.button).toLowerCase(), action: hold, ...seconds };
+    case 'stick': case 'joystick': case 'trigger':
+      return { op: 'stick', stick: String(call.stick || 'left').toLowerCase(), x: Number(call.x ?? 0), y: Number(call.y ?? 0), ...seconds };
+    case 'wait': case 'sleep':
+      return { op: 'wait', seconds: Math.min(30, Math.max(0, Number(call.seconds ?? 0.5))) };
+    case 'release_all': case 'release':
+      return { op: 'release' };
+    default:
+      return { error: `there's no game_input action called ${call.action}: use key, text, tap, drag, move, touch_down, touch_up, gamepad, stick, wait or release_all.` };
   }
 }
 
@@ -810,6 +907,8 @@ let requestStart = 0;   // where the question being worked on starts in messages
  * context cache (pageOut) are left out, with a note in their place saying what they were. */
 function forModel() {
   const toolTurns = messages.map((m, i) => (m.kind === 'tool' && !m.paged ? i : -1)).filter((i) => i >= 0);
+  // Only the newest screenshot is sent (to a cloud model; a local one was told what it showed).
+  const lastImages = messages.map((m, i) => (m.images && m.images.length && !m.paged ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
   const fullFrom = toolTurns.length > KEPT_TOOL_RESULTS ? toolTurns[toolTurns.length - KEPT_TOOL_RESULTS] : 0;
   return [{ role: 'system', content: systemPrompt() }, ...messages.flatMap((m, i) => {
     if (m.paged) return m.stub ? [{ role: 'user', content: m.stub, keep: true }] : [];
@@ -820,7 +919,9 @@ function forModel() {
         + (m.archived ? `; load_memory ${m.archived} has all of it)` : ')');
     }
     if (m.role === 'assistant' && m.thinking && i >= requestStart) content = `<think>\n${m.thinking.slice(-2000)}\n</think>\n\n${content}`;
-    return [{ role: m.role, content, keep: !!m.keep }];
+    const out = { role: m.role, content, keep: !!m.keep };
+    if (m.images && i === lastImages && modelInfo(settings.selected).cloud) out.images = m.images;
+    return [out];
   })];
 }
 
@@ -992,7 +1093,8 @@ async function send() {
       for (const call of calls) {
         if (stopped) break;
         const key = JSON.stringify(call);
-        if (seen.has(key)) {
+        const playing = TOOL[call.tool] && TOOL[call.tool].kind === 'game';
+        if (!playing && seen.has(key)) {
           repeats++;
           results.push(`${call.tool}: You already made this exact call (step ${seen.get(key)}); its result is above. Don't repeat it: `
             + 'use what it returned, try something different, or give your answer.');
@@ -1008,7 +1110,8 @@ async function send() {
       // A long result is cut short once newer ones come: it's set aside whole, to be loaded back.
       const archived = content.length > 1200 && !calls.every((c) => c.tool === 'load_memory' || c.tool === 'recall')
         ? await setAside(`Results of ${calls.map((c) => c.tool + (c.path ? ' ' + c.path : c.query ? ` "${c.query}"` : '')).join(', ')}`, content) : null;
-      messages.push({ role: 'user', kind: 'tool', content, archived, shown: results.length + ' tool result' + (results.length === 1 ? '' : 's') });
+      const images = pendingImages.splice(0);
+      messages.push({ role: 'user', kind: 'tool', content, archived, ...(images.length ? { images } : {}), shown: results.length + ' tool result' + (results.length === 1 ? '' : 's') });
       render();
       if (repeats >= MAX_REPEATS) {
         messages.push({ role: 'assistant', content: '', kind: 'error', shown: 'The agent kept repeating the same steps, so it was stopped. Try asking more specifically, or with a bigger model.' });
@@ -1161,7 +1264,8 @@ function saveChat() {
   if (!chatId || !messages.length) return;
   const first = messages.find((m) => m.role === 'user' && !m.kind);
   const title = String(first ? first.shown ?? first.content : 'Chat').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Chat';
-  const chat = { version: 1, title, model: settings.selected, messages, cards: cards.map((c) => ({ at: c.at, ...c.record })) };
+  const kept = messages.map((m) => (m.images ? { ...m, images: undefined } : m));
+  const chat = { version: 1, title, model: settings.selected, messages: kept, cards: cards.map((c) => ({ at: c.at, ...c.record })) };
   api.native({ cmd: 'chats', op: 'save', id: chatId, chat }).catch(() => {});
 }
 
@@ -1557,7 +1661,7 @@ function saveSetting(change) {
   Object.assign(settings, change);
   api.native({ cmd: 'aiChatSettings', ...change }).catch(() => {});
   // These change what fits (and Faster answers, whether its draft is here): asked again.
-  if ('contextSize' in change || 'kvBits' in change || 'fasterAnswers' in change) loadSettings();
+  if ('contextSize' in change || 'kvBits' in change || 'fasterAnswers' in change || 'vision' in change) loadSettings();
   updateControls();
   updateMeter();
   renderSettings();
@@ -1665,6 +1769,17 @@ function renderSettings() {
       (v) => saveSetting({ kvBits: Number(v) })),
       'How precisely the model remembers what it has read. Smaller keeps half of it at 4 bits, fitting about a third more context, a little less accurately.');
     // Faster answers (speculative decoding, AIChatService): Standard and Smart.
+    // Vision: Standard and Smart see the game (look_at_game) with their vision encoders.
+    const vision = info.vision || 'unavailable';
+    if (vision !== 'unavailable' && vision !== 'cloud') {
+      row('Vision', select([['off', 'Off'], ['on', 'On']], vision === 'off' ? 'off' : 'on', (v) => saveSetting({ vision: v === 'on' })),
+        'Lets the agent see the running game: this model describes its screenshots with its vision encoder, a download of under 1 GB.');
+      const notes = {
+        download: 'Vision needs this model\'s vision encoder: it downloads in the background (Settings → AI shows its progress).',
+        downloading: 'The vision encoder is downloading; the agent can see the game once it\'s here.',
+      };
+      if (notes[vision]) panel.append(element('div', 'chat-setting-note', notes[vision]));
+    }
     const faster = info.fasterAnswers || 'unavailable';
     if (faster !== 'unavailable') {
       row('Faster answers', select([['off', 'Off'], ['on', 'On (experimental)']], faster === 'off' ? 'off' : 'on',
@@ -1884,6 +1999,12 @@ function drawCard(card) {
     details.append(element('summary', null, 'Output'), element('pre', 'chat-diff', r.output));
     el.append(details);
   }
+  if (r.image) {
+    const img = element('img', 'chat-shot');
+    img.src = 'data:image/jpeg;base64,' + r.image;
+    img.alt = 'Screenshot of the game';
+    el.append(img);
+  }
   if (r.path && r.state === 'done' && r.preview) {
     const open = element('button', 'chat-small', 'Open');
     open.addEventListener('click', () => api.openFile(r.path));
@@ -1900,7 +2021,8 @@ function redrawCard(card) {
 }
 
 function toolCard(result, state, output) {
-  addCard({ type: 'tool', state, summary: result.summary, preview: result.preview || null, output: output ? clip(output, 8000) : null, path: result.path || null });
+  addCard({ type: 'tool', state, summary: result.summary, preview: result.preview || null, output: output ? clip(output, 8000) : null, path: result.path || null,
+    ...(result.image ? { image: result.image } : {}) });
 }
 
 /** A note in the chat that stays where it is when the chat is drawn again. */

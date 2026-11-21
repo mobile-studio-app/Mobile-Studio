@@ -56,6 +56,7 @@ final class AppSettings {
             Key.chatThinking: false,
             Key.chatKVBits: 8,
             Key.chatFasterAnswers: false,
+            Key.chatVision: false,
             Key.contextCacheLimit: ContextCache.defaultLimit,
             Key.useJIT: true,
             Key.downloadOverCellular: false,
@@ -84,6 +85,7 @@ final class AppSettings {
         static let chatThinking = "settings.ai.chatThinking"
         static let chatKVBits = "settings.ai.chatKVBits"
         static let chatFasterAnswers = "settings.ai.chatFasterAnswers"
+        static let chatVision = "settings.ai.chatVision"
         static let contextCacheLimit = "settings.ai.contextCacheLimit"
         static let useJIT = "settings.run.jit"
         static let downloadOverCellular = "settings.ai.cellular"
@@ -191,6 +193,13 @@ final class AppSettings {
     var chatFasterAnswers: Bool {
         get { defaults.bool(forKey: Key.chatFasterAnswers) }
         set { set(newValue, Key.chatFasterAnswers) }
+    }
+
+    /// Vision: Standard and Smart describe screenshots of the game with their vision encoders (the
+    /// Chat agent's look_at_game); cloud models see them without it.
+    var chatVision: Bool {
+        get { defaults.bool(forKey: Key.chatVision) }
+        set { set(newValue, Key.chatVision) }
     }
 
     /// The most storage the context cache (the agent's memory and saved model states) may take:

@@ -216,6 +216,10 @@ function coerce(param, raw) {
       const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
       return Number.isFinite(n) ? { value: Math.round(n) } : { error: `${param.name} should be a number, not ${JSON.stringify(String(raw).slice(0, 30))}` };
     }
+    case 'number': {
+      const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+      return Number.isFinite(n) ? { value: n } : { error: `${param.name} should be a number, not ${JSON.stringify(String(raw).slice(0, 30))}` };
+    }
     case 'bool':
       return { value: raw === true || /^(true|yes|1)$/i.test(String(raw).trim()) };
     case 'array': {

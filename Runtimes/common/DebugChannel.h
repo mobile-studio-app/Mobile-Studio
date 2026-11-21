@@ -41,6 +41,11 @@ void dc_debug_send(const char *json);
  * 0: doesn't wait). Returns NULL on timeout or once the run is ending. */
 char *dc_debug_receive(double timeout);
 
+/* The Chat agent's next command (free() it), or NULL: dc_debug_command routes commands that
+ * start "agent:" here (without that prefix), whether or not the program is being debugged.
+ * Replies go through dc_debug_send, as JSON starting {"agent":. Doesn't wait. */
+char *dc_agent_receive(void);
+
 #ifdef __cplusplus
 }
 #endif

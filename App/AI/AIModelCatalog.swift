@@ -43,6 +43,9 @@ struct LocalModel {
     /// A small model with the same vocabulary that can draft for it (Faster answers: speculative
     /// decoding, AIChatService), by id.
     var draft: String? = nil
+    /// Its vision encoder (an mmproj file), by id: with it the model can describe an image (the
+    /// Chat agent's look_at_game, AIChatService.describe).
+    var vision: String? = nil
 
     enum PromptFormat {
         /// The model's own chat template (llama.cpp's built-in version of it).
@@ -213,7 +216,7 @@ enum AIModelCatalog {
                    url: hf("unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"),
                    sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
                    bytes: 2_740_937_888, minimumMemory: 6_000_000_000, chats: true, license: "Apache 2.0", trainedContext: 262144, kvBytesPerToken: 32768,
-                   agent: true, subagent: true, reasoning: .optional, format: .thinkPrefill, draft: draftID),
+                   agent: true, subagent: true, reasoning: .optional, format: .thinkPrefill, draft: draftID, vision: "qwen3.5-4b-vision"),
         LocalModel(id: "qwen3.5-9b", name: "Qwen3.5 9B", detail: "Qwen's agent",
                    // IQ4_XS: about Q4's quality in half a gigabyte less, which is what fits a 12 GB phone's
                    // share of memory.
@@ -221,7 +224,7 @@ enum AIModelCatalog {
                    url: hf("unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-IQ4_XS.gguf"),
                    sha256: "7e918aeca06c52bcb528ea6b04b4ec957e75ee8c0a73138854c0dfcf371ea429",
                    bytes: 5_168_653_536, minimumMemory: 10_000_000_000, chats: true, license: "Apache 2.0", trainedContext: 262144, kvBytesPerToken: 32768,
-                   agent: true, subagent: true, reasoning: .optional, format: .thinkPrefill, draft: draftID),
+                   agent: true, subagent: true, reasoning: .optional, format: .thinkPrefill, draft: draftID, vision: "qwen3.5-9b-vision"),
     ]
 
     /// Faster answers' draft model: Qwen3.5 0.8B guesses a few tokens ahead and Qwen3.5 4B or 9B checks
@@ -235,7 +238,22 @@ enum AIModelCatalog {
         bytes: 532_517_120, minimumMemory: 6_000_000_000, license: "Apache 2.0", trainedContext: 262144, kvBytesPerToken: 12288,
         reasoning: .optional, format: .thinkPrefill)
 
-    static let all = [codeLight, fast, regular] + chatModels + [draft]
+    /// The Qwen3.5 tiers' vision encoders (mmproj), which let the agent see the game
+    /// (look_at_game): they download when Vision is on.
+    static let visionModels: [LocalModel] = [
+        LocalModel(id: "qwen3.5-4b-vision", name: "Qwen3.5 4B vision", detail: "Lets Standard see images",
+                   fileName: "Qwen3.5-4B-mmproj-F16.gguf",
+                   url: hf("unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf"),
+                   sha256: "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
+                   bytes: 672_423_616, minimumMemory: 6_000_000_000, license: "Apache 2.0"),
+        LocalModel(id: "qwen3.5-9b-vision", name: "Qwen3.5 9B vision", detail: "Lets Smart see images",
+                   fileName: "Qwen3.5-9B-mmproj-F16.gguf",
+                   url: hf("unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-F16.gguf"),
+                   sha256: "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f",
+                   bytes: 918_166_080, minimumMemory: 10_000_000_000, license: "Apache 2.0"),
+    ]
+
+    static let all = [codeLight, fast, regular] + chatModels + [draft] + visionModels
 
     /// Models the catalog used to have: their files, deleted at launch, and the model that takes
     /// over a setting that named one. Before the tiers, Settings → Advanced offered many models;

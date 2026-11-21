@@ -282,6 +282,12 @@ final class IDEViewController: UIViewController, DuoLayoutManagerDelegate, UIGes
         ProgramRunCapture.shared.startRun = { [weak self] in self?.run() }
         ProgramRunCapture.shared.stopRun = { [weak self] in self?.stopGame() }
         ProgramRunCapture.shared.isRunning = { [weak self] in self?.runtimeHost.isRunning ?? false }
+        // The Chat agent's look_at_game and game_input: a running LÖVE game, through its runtime.
+        GameAgent.shared.send = { [weak self] command in self?.runtimeHost.sendDebugCommand(command) }
+        GameAgent.shared.gameRunning = { [weak self] in
+            guard let host = self?.runtimeHost, host.isRunning, let runtime = host.active else { return false }
+            return !runtime.isConsole
+        }
         PythonPackages.shared.startPython = { [weak self] arguments in try self?.startPip(arguments) }
         FileIconTheme.shared.callEditor = { [weak self] body, arguments, completion in
             guard let self else { return completion(nil) }
@@ -1189,6 +1195,7 @@ extension IDEViewController: RuntimeHostDelegate {
     func runtimeHost(_ host: RuntimeHost, didExitWithCode code: Int32) {
         endDebugSession()
         ProgramRunCapture.shared.exited(code: code)
+        GameAgent.shared.gameEnded()
         let failed = code != 0 || runHadError
         if failed && !stopRequested {
             // Keep the stage (and its console) open so the failure can be read.

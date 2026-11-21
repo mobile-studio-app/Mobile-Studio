@@ -124,6 +124,12 @@ jobs:
       - name: Browser tests
         working-directory: Editor
         run: npm test
+      # The LÖVE hooks' agent (Runtimes/love-12.0/duocode_hooks.lua) with a stand-in for LÖVE, in
+      # LuaJIT as LÖVE runs it.
+      - name: Lua tests
+        run: |
+          sudo apt-get install -y --no-install-recommends luajit > /dev/null
+          luajit Tests/Lua/hooks_agent_test.lua
 
   build:
     needs: [node, editor-tests]

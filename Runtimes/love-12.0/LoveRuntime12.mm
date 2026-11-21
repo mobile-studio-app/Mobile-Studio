@@ -211,6 +211,24 @@ static int dc_lua_debug_receive(lua_State *L) {
     return 1;
 }
 
+// The Chat agent's channel (duocode_hooks.lua's agent section): its next command, or nil; and
+// a reply (JSON starting {"agent":) for the host.
+static int dc_lua_agent_receive(lua_State *L) {
+    char *command = dc_agent_receive();
+    if (!command) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushstring(L, command);
+    free(command);
+    return 1;
+}
+
+static int dc_lua_agent_send(lua_State *L) {
+    dc_debug_send(luaL_checkstring(L, 1));
+    return 0;
+}
+
 /// Loads duocode_debugger.lua when this run is debugged. Returns a registry reference to the
 /// debugger table, or LUA_NOREF.
 static int start_debugger(lua_State *L) {
@@ -269,7 +287,9 @@ static void install_hooks(lua_State *L) {
     lua_pushcfunction(L, dc_lua_report_error);
     lua_pushcfunction(L, dc_lua_warn);
     lua_pushcfunction(L, dc_lua_set_game_mode);
-    if (lua_pcall(L, 4, 0, 0) != 0) {
+    lua_pushcfunction(L, dc_lua_agent_receive);
+    lua_pushcfunction(L, dc_lua_agent_send);
+    if (lua_pcall(L, 6, 0, 0) != 0) {
         std::string msg = std::string("Mobile Studio hooks failed: ") + (lua_tostring(L, -1) ?: "?");
         dc_love_log(DC_LOG_WARN, msg.c_str());
         lua_pop(L, 1);

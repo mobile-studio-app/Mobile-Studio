@@ -427,6 +427,7 @@ final class EditorWebView: NSObject, WKScriptMessageHandlerWithReply {
                                   ["id": $0.choice.rawValue, "name": $0.name, "detail": $0.detail, "ready": $0.ready, "suggested": $0.suggested, "cloud": $0.cloud,
                                    "agent": $0.agent, "subagent": $0.subagent, "reasoning": $0.reasoning.rawValue, "tier": $0.tier ?? "",
                                    "fasterAnswers": AIChatService.shared.fasterAnswersState(for: $0.choice),
+                                   "vision": AIChatService.shared.visionState(for: $0.choice),
                                    "contexts": $0.contexts.map { ["tokens": $0.tokens, "bytes": $0.bytes, "fits": $0.fits] }]
                               },
                               "subagentContextSize": s.subagentContextSize,
@@ -449,6 +450,11 @@ final class EditorWebView: NSObject, WKScriptMessageHandlerWithReply {
                 if let thinking = body["thinking"] as? Bool { s.chatThinking = thinking }
                 // Faster answers: on downloads the draft model if it isn't here; either way the model
                 // loads again with or without it when next asked.
+                // Vision: on downloads the Chat model's vision encoder if it isn't here.
+                if let vision = body["vision"] as? Bool {
+                    s.chatVision = vision
+                    if vision { AIChatService.shared.visionTurnedOn() }
+                }
                 if let faster = body["fasterAnswers"] as? Bool {
                     s.chatFasterAnswers = faster
                     if faster, !AIModelCatalog.draft.isDownloaded, AIModelCatalog.draft.isSupported {
@@ -463,6 +469,23 @@ final class EditorWebView: NSObject, WKScriptMessageHandlerWithReply {
                 // The Chat agent's long-term memory for this project, in the context cache: save,
                 // search, read, list and delete (chat.js's remember, recall, load_memory and forget).
                 ContextCache.shared.memory(body["op"] as? String ?? "", body, project: store.currentProject, reply: replyHandler)
+            case "aiDescribe":
+                // look_at_game with a local model: what the screenshot shows, from its vision encoder.
+                guard let image = Data(base64Encoded: body["image"] as? String ?? "") else { replyHandler(nil, "No image."); return }
+                AIChatService.shared.describe(image, question: body["question"] as? String ?? "Describe this screenshot.") { result in
+                    switch result {
+                    case .success(let text): replyHandler(text, nil)
+                    case .failure(let error): replyHandler(nil, error.localizedDescription)
+                    }
+                }
+            case "game":
+                // The Chat agent's look_at_game and game_input (GameAgent): a screenshot of the running
+                // game, or input for it; answered when it's done.
+                if body["op"] as? String == "look" {
+                    GameAgent.shared.look { replyHandler($0, nil) }
+                } else {
+                    GameAgent.shared.input(body["input"] as? [String: Any] ?? [:]) { replyHandler($0, nil) }
+                }
             case "chats":
                 // The Chat panel's saved chats for this project (ChatHistory), apart from the context cache.
                 ChatHistory.shared.handle(body["op"] as? String ?? "", body, project: store.currentProject, reply: replyHandler)
@@ -474,7 +497,8 @@ final class EditorWebView: NSObject, WKScriptMessageHandlerWithReply {
                 let id = body["id"] as? String ?? ""
                 let messages = (body["messages"] as? [[String: Any]] ?? []).compactMap { m -> ChatMessage? in
                     guard let role = m["role"] as? String, let content = m["content"] as? String else { return nil }
-                    return ChatMessage(role: role, content: content, keep: m["keep"] as? Bool ?? false)
+                    let images = (m["images"] as? [String] ?? []).compactMap { Data(base64Encoded: $0) }
+                    return ChatMessage(role: role, content: content, keep: m["keep"] as? Bool ?? false, images: images)
                 }
                 // A subagent names its own model; the conversation uses the Chat model.
                 let choice = (body["model"] as? String).flatMap(AIModelChoice.init(rawValue:))

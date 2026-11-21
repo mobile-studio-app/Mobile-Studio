@@ -84,7 +84,10 @@ final class RuntimeHost: NSObject {
             debug_event: { ctx, json in
                 guard let ctx, let json else { return }
                 let host = Unmanaged<RuntimeHost>.fromOpaque(ctx).takeUnretainedValue()
-                host.onDebugEvent?(String(cString: json))
+                let text = String(cString: json)
+                // The Chat agent's replies share the channel ({"agent": ...}); the rest is the debugger's.
+                if GameAgent.shared.handle(text) { return }
+                host.onDebugEvent?(text)
             }
         ))
     }
