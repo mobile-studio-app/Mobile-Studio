@@ -327,13 +327,21 @@ fn reply(result: Result<Value, String>) -> *mut c_char {
 pub unsafe extern "C" fn dc_lease_call(request: *const c_char, callback: Option<Callback>, context: *mut c_void) -> *mut c_char {
     let request = if request.is_null() { String::new() } else { CStr::from_ptr(request).to_string_lossy().into_owned() };
     let asker = Asker { callback, context };
+    // Both of rustls's crypto backends end up in the build (ring and aws-lc), and then it won't
+    // pick one by itself: it panics at the first TLS connection. Impactor's apps do the same.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let result = std::panic::catch_unwind(move || {
         let request: Value = serde_json::from_str(&request).map_err(|e| format!("Bad request: {e}"))?;
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
             .map_err(|e| e.to_string())?;
         runtime.block_on(run(request, asker))
     });
-    reply(result.unwrap_or_else(|_| Err("It failed unexpectedly.".to_string())))
+    reply(result.unwrap_or_else(|panic| {
+        let reason = panic.downcast_ref::<&str>().map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(format!("It failed unexpectedly: {reason}"))
+    }))
 }
 
 /// Frees a reply from dc_lease_call.
