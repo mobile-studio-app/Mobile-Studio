@@ -1,0 +1,348 @@
+//! Keeps Mobile Studio installed: renews its 7-day provisioning profile and installs new builds
+//! of itself, on the phone, without a computer.
+//!
+//! - Apple's developer services (sign-in, profiles, signing) come from Plume Impactor's
+//!   plume_core and plume_utils, the tool the app is sideloaded with.
+//! - The phone's own install services are reached through idevice: the app connects to the
+//!   phone's Remote Pairing service through a loopback VPN (LocalDevVPN, 10.7.0.1) with a
+//!   pairing file, opens the encrypted tunnel and talks to misagent (profiles) and
+//!   installation_proxy (apps) over it.
+//!
+//! One C entry point takes a JSON request and returns a JSON reply; questions for the user (the
+//! 2FA code) and progress go through a callback.
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine;
+use serde_json::{json, Value};
+
+use idevice::remote_pairing::{connect_tls_psk_tunnel_native, RemotePairingClient, RpPairingFile, RpPairingSocket};
+use idevice::rsd::RsdHandshake;
+use idevice::tcp::handle::AdapterHandle;
+use idevice::RsdService;
+use plume_core::auth::{Account, TwoFactorAction, TwoFactorMethod, TwoFactorRequest};
+use plume_core::developer::DeveloperSession;
+use apple_codesign::AppleCertificate;
+use plume_core::{AnisetteConfiguration, CertificateIdentity, MobileProvision};
+use plume_utils::{Bundle, PlistInfoTrait, Signer, SignerMode, SignerOptions};
+
+/// Asks the app something (or tells it something). `event` is JSON; an answer, if any, is
+/// written to `reply` (NUL-terminated). Returns 0 when answered, anything else to cancel.
+pub type Callback = extern "C" fn(context: *mut c_void, event: *const c_char, reply: *mut c_char, capacity: usize) -> i32;
+
+#[derive(Clone, Copy)]
+struct Asker {
+    callback: Option<Callback>,
+    context: *mut c_void,
+}
+// The app's callback may be called from any thread.
+unsafe impl Send for Asker {}
+unsafe impl Sync for Asker {}
+
+impl Asker {
+    fn ask(&self, event: Value) -> Option<String> {
+        let callback = self.callback?;
+        let event = CString::new(event.to_string()).ok()?;
+        let mut reply = vec![0u8; 512];
+        let answered = callback(self.context, event.as_ptr(), reply.as_mut_ptr() as *mut c_char, reply.len());
+        if answered != 0 {
+            return None;
+        }
+        let end = reply.iter().position(|&b| b == 0).unwrap_or(reply.len());
+        Some(String::from_utf8_lossy(&reply[..end]).trim().to_string())
+    }
+
+    fn tell(&self, event: Value) {
+        let _ = self.ask(event);
+    }
+}
+
+fn text(request: &Value, key: &str) -> String {
+    request.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn required(request: &Value, key: &str) -> Result<String, String> {
+    let value = text(request, key);
+    if value.is_empty() { Err(format!("{key} is missing")) } else { Ok(value) }
+}
+
+fn anisette(request: &Value) -> Result<AnisetteConfiguration, String> {
+    let directory = PathBuf::from(required(request, "dataDir")?);
+    std::fs::create_dir_all(&directory).map_err(|e| format!("Couldn't make {}: {e}", directory.display()))?;
+    let mut configuration = AnisetteConfiguration::new().set_configuration_path(directory);
+    let server = text(request, "anisetteServer");
+    if !server.is_empty() {
+        configuration = configuration.set_anisette_url(server);
+    }
+    Ok(configuration)
+}
+
+// MARK: - Apple ID
+
+/// Signs in to Apple (with 2FA through the callback) and returns what's kept to use the
+/// developer services later without the password: the account's DSID and Xcode token.
+async fn login(request: &Value, asker: Asker) -> Result<Value, String> {
+    let email = required(request, "email")?;
+    let password = required(request, "password")?;
+    let configuration = anisette(request)?;
+    let credentials = move || Ok((email.clone(), password.clone()));
+    let two_factor = move |request: TwoFactorRequest| -> Result<TwoFactorAction, String> {
+        let phones: Vec<Value> = request.trusted_phone_numbers.iter()
+            .map(|p| json!({ "id": p.id, "number": p.number_with_dial_code }))
+            .collect();
+        let method = if request.method == TwoFactorMethod::Sms { "sms" } else { "device" };
+        let answer = asker.ask(json!({ "type": "code", "method": method, "phones": phones }))
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| "Sign-in was cancelled.".to_string())?;
+        if let Some(id) = answer.strip_prefix("sms:") {
+            return Ok(TwoFactorAction::SendSms(id.parse().unwrap_or(1)));
+        }
+        Ok(TwoFactorAction::SubmitCode(answer))
+    };
+    let account = Account::login(credentials, two_factor, configuration).await.map_err(|e| e.to_string())?;
+    let session = DeveloperSession::using_account(account).await.map_err(|e| e.to_string())?;
+    let teams = session.qh_list_teams().await.map_err(|e| e.to_string())?;
+    let teams: Vec<Value> = teams.teams.iter().map(|t| json!({ "id": t.team_id, "name": t.name })).collect();
+    Ok(json!({ "adsid": session.adsid(), "token": session.xcode_gs_token(), "teams": teams }))
+}
+
+async fn session(request: &Value) -> Result<DeveloperSession, String> {
+    let adsid = required(request, "adsid")?;
+    let token = required(request, "token")?;
+    DeveloperSession::new(adsid, token, anisette(request)?).await
+        .map_err(|e| format!("Apple didn't accept the saved sign-in ({e}). Sign in again."))
+}
+
+async fn team(session: &DeveloperSession, request: &Value) -> Result<String, String> {
+    let wanted = text(request, "team");
+    let teams = session.qh_list_teams().await.map_err(|e| e.to_string())?.teams;
+    if !wanted.is_empty() {
+        if teams.iter().any(|t| t.team_id == wanted) {
+            return Ok(wanted);
+        }
+        return Err(format!("This Apple ID isn't in team {wanted}, the team Mobile Studio is signed with. Sign in with the Apple ID you sideloaded it with."));
+    }
+    teams.first().map(|t| t.team_id.clone()).ok_or_else(|| "This Apple ID has no developer team.".to_string())
+}
+
+// MARK: - Profiles
+
+/// A fresh provisioning profile for the app (`bundleId`): Apple's free profiles last 7 days.
+async fn profile(request: &Value) -> Result<Value, String> {
+    let session = session(request).await?;
+    let team = team(&session, request).await?;
+    let bundle_id = required(request, "bundleId")?;
+    let app_id = match session.qh_get_app_id(&team, &bundle_id).await.map_err(|e| e.to_string())? {
+        Some(id) => id,
+        None => {
+            session.qh_ensure_app_id(&team, &"Mobile Studio".to_string(), &bundle_id).await.map_err(|e| e.to_string())?;
+            session.qh_get_app_id(&team, &bundle_id).await.map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("Apple has no app ID {bundle_id}."))?
+        }
+    };
+    let response = session.qh_get_profile(&team, &app_id.app_id_id).await.map_err(|e| e.to_string())?;
+    let data: Vec<u8> = response.provisioning_profile.encoded_profile.as_ref().to_vec();
+    let provision = MobileProvision::load_with_bytes(data.clone()).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "team": team,
+        "profile": base64::engine::general_purpose::STANDARD.encode(&data),
+        "expires": provision.expiration_date().to_xml_format(),
+    }))
+}
+
+// MARK: - The phone's own services
+
+/// Opens the encrypted tunnel to the phone's services through the loopback VPN.
+async fn tunnel(request: &Value) -> Result<(AdapterHandle, RsdHandshake), String> {
+    let pairing_path = required(request, "pairing")?;
+    let bytes = std::fs::read(&pairing_path).map_err(|e| format!("The pairing file couldn't be read: {e}"))?;
+    let mut pairing = RpPairingFile::from_bytes(&bytes)
+        .map_err(|e| format!("That isn't a remote pairing (RPPairing) file: {e}"))?;
+    let address: IpAddr = text(request, "address").parse().unwrap_or_else(|_| IpAddr::from([10, 7, 0, 1]));
+    let port = request.get("port").and_then(Value::as_u64).filter(|p| *p > 0 && *p < 65536).unwrap_or(49152) as u16;
+    let host = { let h = text(request, "hostname"); if h.is_empty() { "Mobile Studio".to_string() } else { h } };
+    let target = SocketAddr::new(address, port);
+
+    let not_reached = |e: String| format!("Couldn't reach the phone's install service at {target} ({e}). Is LocalDevVPN on?");
+    let stream = tokio::time::timeout(Duration::from_secs(6), tokio::net::TcpStream::connect(target)).await
+        .map_err(|_| not_reached("timed out".into()))?
+        .map_err(|e| not_reached(e.to_string()))?;
+    let mut client = RemotePairingClient::new(RpPairingSocket::new(stream), &host, &mut pairing);
+    tokio::time::timeout(Duration::from_secs(20), client.connect(|_: u8| async { String::new() }, 0u8)).await
+        .map_err(|_| "The phone didn't answer the pairing check.".to_string())?
+        .map_err(|e| format!("The phone didn't accept the pairing file ({e}). Make a new one."))?;
+
+    let tunnel_port = client.create_tcp_listener().await.map_err(|e| format!("The tunnel couldn't be opened: {e}"))?;
+    let tunnel_stream = tokio::net::TcpStream::connect(SocketAddr::new(address, tunnel_port)).await
+        .map_err(|e| format!("The tunnel couldn't be opened: {e}"))?;
+    let tunnel = connect_tls_psk_tunnel_native(Box::new(tunnel_stream), client.encryption_key()).await
+        .map_err(|e| format!("The tunnel couldn't be opened: {e}"))?;
+    let client_ip: IpAddr = tunnel.info.client_address.parse().map_err(|e| format!("{e}"))?;
+    let server_ip: IpAddr = tunnel.info.server_address.parse().map_err(|e| format!("{e}"))?;
+    let mtu = tunnel.info.mtu as usize;
+    let rsd_port = tunnel.info.server_rsd_port;
+    let mut adapter = idevice::tcp::adapter::Adapter::new(Box::new(tunnel.into_inner()), client_ip, server_ip);
+    adapter.set_mss(mtu.saturating_sub(60));
+    let mut adapter = adapter.to_async_handle();
+    let rsd = adapter.connect(rsd_port).await.map_err(|e| format!("The phone's service list couldn't be read: {e}"))?;
+    let handshake = RsdHandshake::new(rsd).await.map_err(|e| format!("The phone's service list couldn't be read: {e}"))?;
+    Ok((adapter, handshake))
+}
+
+/// Checks the tunnel opens (LocalDevVPN on, pairing file accepted).
+async fn probe(request: &Value) -> Result<Value, String> {
+    tunnel(request).await?;
+    Ok(json!({}))
+}
+
+/// Installs a provisioning profile on the phone: the app keeps running with the new expiry,
+/// nothing is reinstalled.
+async fn install_profile(request: &Value) -> Result<Value, String> {
+    let profile = base64::engine::general_purpose::STANDARD.decode(required(request, "profile")?)
+        .map_err(|e| format!("The profile is damaged: {e}"))?;
+    let (mut adapter, mut handshake) = tunnel(request).await?;
+    let mut misagent = idevice::misagent::MisagentClient::connect_rsd(&mut adapter, &mut handshake).await
+        .map_err(|e| format!("The phone's profile service couldn't be reached: {e}"))?;
+    misagent.install(profile).await.map_err(|e| format!("The phone didn't take the profile: {e}"))?;
+    Ok(json!({}))
+}
+
+// MARK: - Updating itself
+
+/// Signs a build of Mobile Studio (an unpacked .app) as this copy is signed, with the user's
+/// certificate and a fresh profile, and installs it over this copy. iOS closes the app to
+/// finish installing.
+async fn update(request: &Value, asker: Asker) -> Result<Value, String> {
+    let app = PathBuf::from(required(request, "app")?);
+    let bundle_id = required(request, "bundleId")?;
+    let p12 = base64::engine::general_purpose::STANDARD.decode(required(request, "p12")?)
+        .map_err(|e| format!("The certificate is damaged: {e}"))?;
+    let password = text(request, "password");
+
+    asker.tell(json!({ "type": "progress", "stage": "Signing", "fraction": 0.0 }));
+    let session = session(request).await?;
+    let team = team(&session, request).await?;
+    let (certificate, key) = crate::identity(&p12, &password)?;
+    if certificate.apple_team_id().as_deref() != Some(team.as_str()) {
+        return Err(format!("The certificate in Settings › Running › Programs from Extensions isn't team {team}'s. Import the one Mobile Studio is signed with (Impactor › Settings › Export P12)."));
+    }
+    let identity = CertificateIdentity {
+        cert: Some(certificate),
+        key: Some(Box::new(key)),
+        machine_id: None,
+        serial_number: None,
+        p12_data: None,
+        new: false,
+    };
+    let bundle = Bundle::new(app.clone()).map_err(|e| format!("The new build couldn't be read: {e}"))?;
+    let options = SignerOptions { mode: SignerMode::Pem, custom_identifier: Some(bundle_id.clone()), ..Default::default() };
+    let mut signer = Signer::new(Some(identity), options);
+    signer.modify_bundle(&bundle, &Some(team.clone())).await.map_err(|e| format!("The new build couldn't be prepared: {e}"))?;
+    let bundle = Bundle::new(app.clone()).map_err(|e| format!("The new build couldn't be read: {e}"))?;
+    if bundle.get_bundle_identifier().as_deref() != Some(bundle_id.as_str()) {
+        return Err(format!("The new build's bundle ID isn't {bundle_id}."));
+    }
+    signer.register_bundle(&bundle, &session, &team, true).await.map_err(|e| format!("Apple didn't give a profile for the new build: {e}"))?;
+    signer.sign_bundle(&bundle).await.map_err(|e| format!("The new build couldn't be signed: {e}"))?;
+
+    asker.tell(json!({ "type": "progress", "stage": "Installing", "fraction": 0.0 }));
+    let (mut adapter, mut handshake) = tunnel(request).await?;
+    let progress = |(percent, asker): (u64, Asker)| async move {
+        asker.tell(json!({ "type": "progress", "stage": "Installing", "fraction": percent as f64 / 100.0 }));
+    };
+    idevice::utils::installation::upgrade_package_with_callback_rsd(&mut adapter, &mut handshake, &app, None, progress, asker).await
+        .map_err(|e| format!("The phone didn't install the new build: {e}"))?;
+    Ok(json!({}))
+}
+
+/// Unpacks an .ipa into `into` and returns the .app inside it.
+fn unpack(request: &Value) -> Result<Value, String> {
+    let ipa = required(request, "ipa")?;
+    let into = PathBuf::from(required(request, "into")?);
+    let _ = std::fs::remove_dir_all(&into);
+    std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(&ipa).map_err(|e| format!("The download couldn't be opened: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("The download isn't an .ipa: {e}"))?;
+    archive.extract(&into).map_err(|e| format!("The download couldn't be unpacked: {e}"))?;
+    // A GitHub artifact is a zip with the .ipa in it.
+    if !into.join("Payload").exists() {
+        let ipa = std::fs::read_dir(&into).map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "ipa"))
+            .ok_or_else(|| "The download has no .ipa in it.".to_string())?;
+        let inner = std::fs::File::open(&ipa).map_err(|e| e.to_string())?;
+        zip::ZipArchive::new(inner).and_then(|mut a| a.extract(&into)).map_err(|e| format!("The .ipa couldn't be unpacked: {e}"))?;
+        let _ = std::fs::remove_file(&ipa);
+    }
+    let payload = into.join("Payload");
+    let app = std::fs::read_dir(&payload).map_err(|_| "The .ipa has no Payload folder.".to_string())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "app"))
+        .ok_or_else(|| "The .ipa has no app in it.".to_string())?;
+    Ok(json!({ "app": app.to_string_lossy() }))
+}
+
+/// Reads a provisioning profile (the app's embedded one, say): its expiry and team.
+fn read_profile(request: &Value) -> Result<Value, String> {
+    let path = required(request, "path")?;
+    let provision = MobileProvision::load_with_path(Path::new(&path)).map_err(|e| e.to_string())?;
+    Ok(json!({ "expires": provision.expiration_date().to_xml_format(), "bundleId": provision.bundle_id() }))
+}
+
+async fn run(request: Value, asker: Asker) -> Result<Value, String> {
+    match text(&request, "op").as_str() {
+        "login" => login(&request, asker).await,
+        "profile" => profile(&request).await,
+        "probe" => probe(&request).await,
+        "installProfile" => install_profile(&request).await,
+        "update" => update(&request, asker).await,
+        "unpack" => unpack(&request),
+        "readProfile" => read_profile(&request),
+        other => Err(format!("Unknown operation {other}")),
+    }
+}
+
+fn reply(result: Result<Value, String>) -> *mut c_char {
+    let value = match result {
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() { object.insert("ok".into(), Value::Bool(true)); }
+            value
+        }
+        Err(message) => json!({ "error": message }),
+    };
+    CString::new(value.to_string()).unwrap_or_default().into_raw()
+}
+
+/// C entry point: runs one request (JSON with "op") and returns the JSON reply, which the
+/// caller frees with dc_lease_free. Blocks until done: call it off the main thread.
+///
+/// # Safety
+/// `request` must be a NUL-terminated string; `callback` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn dc_lease_call(request: *const c_char, callback: Option<Callback>, context: *mut c_void) -> *mut c_char {
+    let request = if request.is_null() { String::new() } else { CStr::from_ptr(request).to_string_lossy().into_owned() };
+    let asker = Asker { callback, context };
+    let result = std::panic::catch_unwind(move || {
+        let request: Value = serde_json::from_str(&request).map_err(|e| format!("Bad request: {e}"))?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
+            .map_err(|e| e.to_string())?;
+        runtime.block_on(run(request, asker))
+    });
+    reply(result.unwrap_or_else(|_| Err("It failed unexpectedly.".to_string())))
+}
+
+/// Frees a reply from dc_lease_call.
+///
+/// # Safety
+/// `reply` must come from dc_lease_call, once.
+#[no_mangle]
+pub unsafe extern "C" fn dc_lease_free(reply: *mut c_char) {
+    if !reply.is_null() {
+        drop(CString::from_raw(reply));
+    }
+}

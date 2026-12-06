@@ -21,7 +21,9 @@ licence text to go with copies of the app.
 | [vscode-textmate](https://github.com/microsoft/vscode-textmate), [vscode-oniguruma](https://github.com/microsoft/vscode-oniguruma) | extensions' syntax highlighting | MIT (Oniguruma: BSD-2-Clause) |
 | [luaparse](https://github.com/fstirlitz/luaparse) | Lua diagnostics | MIT |
 | [Codicons](https://github.com/microsoft/vscode-codicons) | icons | CC BY 4.0 ([licence](App/Resources/Fonts/codicon-LICENSE.txt)) |
-| [apple-codesign](https://github.com/indygreg/apple-platform-rs) and its Rust dependencies | signing extensions' macOS programs | MPL-2.0 (used unmodified); dependencies under MIT, Apache-2.0, BSD, ISC and Unicode-3.0 |
+| [apple-codesign](https://github.com/indygreg/apple-platform-rs) and its Rust dependencies | signing extensions' macOS programs and new builds of Mobile Studio | MPL-2.0 (with Plume Impactor's changes, source at [claration/Impactor](https://github.com/claration/Impactor/tree/main/3rdparty)); dependencies under MIT, Apache-2.0, BSD, ISC and Unicode-3.0 |
+| [Plume Impactor](https://github.com/claration/Impactor)'s plume_core, plume_utils, plume_store, omnisette and decompress | Keep Installed: Apple developer sign-in, profiles and signing | plume_core MPL-2.0 (used unmodified); the others MIT |
+| [idevice](https://github.com/jkcoxson/idevice) | Keep Installed: the phone's own install services | MIT |
 
 ## Not included
 

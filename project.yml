@@ -88,7 +88,7 @@ targets:
         # libduocode_prepare signs extensions' macOS programs (scripts/build-prepare.sh).
         LIBRARY_SEARCH_PATHS: ["$(SRCROOT)/third_party/prepare", "$(SRCROOT)/third_party/libgit2/ios"]
         OTHER_LDFLAGS: ["-lz", "-lgit2", "-weak_framework", "FoundationModels", "-lduocode_prepare",
-                        "-framework", "Security", "-framework", "CoreFoundation"]
+                        "-framework", "Security", "-framework", "CoreFoundation", "-framework", "SystemConfiguration"]
     postBuildScripts:
       - name: Install Python standard library
         script: bash "$PROJECT_DIR/scripts/install-python.sh"
@@ -106,7 +106,17 @@ targets:
         UIRequiresFullScreen: false
         UIApplicationSupportsIndirectInputEvents: true   # trackpad/mouse pointer events
         UIFileSharingEnabled: true                        # projects visible in Files.app
-        NSLocalNetworkUsageDescription: Mobile Studio connects to AI servers on your network (such as Ollama) when you set one up for Chat, and test automation (Settings → Developer) lets a computer on your Wi-Fi control it for testing.
+        NSLocalNetworkUsageDescription: Mobile Studio connects to AI servers on your network (such as Ollama) when you set one up for Chat, test automation (Settings → Developer) lets a computer on your Wi-Fi control it for testing, and Keep Installed (Settings → About) reaches this iPhone's own install service to renew Mobile Studio.
+        # Keep Installed finds this iPhone's Remote Pairing service by its Bonjour advertisement.
+        NSBonjourServices:
+          - _remotepairing._tcp
+        # Keep Installed renews in the background while LocalDevVPN is on.
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.duocode.ide.lease-renew
+        # The commit a CI build was made from (MS_BUILD_COMMIT), to tell when there's a newer one.
+        MSBuildCommit: $(MS_BUILD_COMMIT)
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true   # a Chat model server on the local network, often plain http
         LSSupportsOpeningDocumentsInPlace: true

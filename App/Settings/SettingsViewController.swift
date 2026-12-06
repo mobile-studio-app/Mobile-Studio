@@ -36,7 +36,7 @@ final class SettingsViewController: UITableViewController {
             case .running: return [.run, .programs]
             case .sourceControl: return [.account]
             case .advanced: return [.files, .diagnostics, .developer]
-            case .about: return [.about]
+            case .about: return [.lease, .about]
             }
         }
 
@@ -50,13 +50,18 @@ final class SettingsViewController: UITableViewController {
             case .running: return ["LuaJIT JIT Compiler", "Running Games", "Programs from Extensions", "Signing Certificate"]
             case .sourceControl: return ["GitHub", "Sign in", "Smart Commit"]
             case .advanced: return ["settings.json", "keybindings.json", "Keyboard Shortcuts", "Diagnostics", "Crash Reports", "Logs", "Test Automation", "Pairing Code", "Developer"]
-            case .about: return ["Version", "Check for Updates", "What's New", "Runtimes", "Device Memory", "Licences"]
+            case .about: return ["Keep Installed", "Renew", "Expires", "Expiry", "Pairing File", "LocalDevVPN", "Apple ID", "Update to Latest Build", "Version", "Check for Updates", "What's New", "Runtimes", "Device Memory", "Licences"]
             }
         }
     }
 
     fileprivate enum Section: Int, CaseIterable {
-        case editor, suggestions, ai, aiMerge, chat, cloud, contextCache, run, programs, account, files, diagnostics, developer, about
+        case editor, suggestions, ai, aiMerge, chat, cloud, contextCache, run, programs, account, files, diagnostics, developer, lease, about
+    }
+
+    /// Keep Installed's rows.
+    private enum LeaseRow: Int, CaseIterable {
+        case expires, appleID, pairing, renew, update, automatic
     }
 
     /// Posted to open a settings file (userInfo "path") in the editor.
@@ -97,6 +102,15 @@ final class SettingsViewController: UITableViewController {
         NotificationCenter.default.addObserver(self, selector: #selector(automationChanged),
                                                name: AutomationServer.didChange, object: nil)
         if index(.contextCache) != nil { refreshCacheUsage() }
+        if index(.lease) != nil {
+            NotificationCenter.default.addObserver(self, selector: #selector(leaseChanged), name: LeaseService.didChange, object: nil)
+            LeaseService.shared.adoptDroppedPairingFile()
+        }
+    }
+
+    @objc private func leaseChanged() {
+        guard let section = index(.lease) else { return }
+        tableView.reloadSections(IndexSet(integer: section), with: .none)
     }
 
     @objc private func doneTapped() {
@@ -163,6 +177,7 @@ final class SettingsViewController: UITableViewController {
         case .files: return 3
         case .diagnostics: return 1
         case .developer: return settings.testAutomation ? 3 : 1
+        case .lease: return LeaseRow.allCases.count
         case .about: return 5
         }
     }
@@ -182,6 +197,7 @@ final class SettingsViewController: UITableViewController {
         case .files: return "Settings Files"
         case .diagnostics: return "Diagnostics"
         case .developer: return "Developer"
+        case .lease: return "Keep Installed"
         case .about: return "About"
         }
     }
@@ -259,6 +275,16 @@ final class SettingsViewController: UITableViewController {
                 and reading state (see tools/duo.py). Only requests with the pairing code are accepted; tap the code \
                 to change it. Turn this off when you're done.\(state)
                 """
+        case .lease:
+            var text = """
+                Renews Mobile Studio's 7-day lease and installs new builds without a computer. Set up once: sign in \
+                with the Apple ID you sideloaded it with, and import a remote pairing (RPPairing) file made on a \
+                computer. Each time, turn on LocalDevVPN (from the App Store). Renew Automatically renews when under \
+                3 days are left, when you open Mobile Studio (or in the background while LocalDevVPN stays on), and \
+                reminds you before it runs out. Updating also needs the certificate in Running › Programs from Extensions.
+                """
+            if let outcome = LeaseService.shared.lastOutcome { text += "\n\nLast: \(outcome)" }
+            return text
         case .about:
             return "Icons are VS Code's Codicons by Microsoft, licensed under CC BY 4.0."
         }
@@ -374,6 +400,8 @@ final class SettingsViewController: UITableViewController {
                 content.secondaryText = AutomationServer.shared.token
                 cell.selectionStyle = .default
             }
+        case .lease:
+            configureLeaseRow(LeaseRow(rawValue: indexPath.row)!, cell: cell, content: &content)
         case .about:
             cell.selectionStyle = .none
             switch indexPath.row {
@@ -553,6 +581,8 @@ final class SettingsViewController: UITableViewController {
                 share.popoverPresentationController?.sourceRect = cell.bounds
             }
             present(share, animated: true)
+        case .lease:
+            leaseTapped(LeaseRow(rawValue: indexPath.row)!, at: indexPath)
         case .about where indexPath.row == 1:
             checkForUpdates(at: indexPath)
         case .about where indexPath.row == 2:
@@ -665,6 +695,196 @@ final class SettingsViewController: UITableViewController {
             let alert = UIAlertController(title: "Couldn't Import", message: error.localizedDescription, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
             present(alert, animated: true)
+        }
+    }
+
+    // MARK: - Keep Installed
+
+    private func configureLeaseRow(_ row: LeaseRow, cell: UITableViewCell, content: inout UIListContentConfiguration) {
+        let lease = LeaseService.shared
+        let busy = lease.activity != nil
+        switch row {
+        case .expires:
+            cell.selectionStyle = .none
+            content.text = "Expires"
+            if let expiry = lease.expiry {
+                let days = expiry.timeIntervalSinceNow / 86400
+                content.secondaryText = LeaseService.dateText(expiry)
+                content.secondaryTextProperties.color = days < 1 ? .systemRed : days < 3 ? .systemOrange : .secondaryLabel
+            } else {
+                content.secondaryText = lease.isSideloaded ? "Unknown" : "Doesn't expire"
+            }
+        case .appleID:
+            content.text = "Apple ID"
+            content.secondaryText = lease.account?.email ?? "Sign In…"
+            if lease.account == nil { content.secondaryTextProperties.color = .tintColor }
+        case .pairing:
+            content.text = "Pairing File"
+            content.secondaryText = lease.hasPairingFile ? "Imported" : "Import…"
+            if !lease.hasPairingFile { content.secondaryTextProperties.color = .tintColor }
+        case .renew:
+            content.text = "Renew Now"
+            content.textProperties.color = busy ? .secondaryLabel : .tintColor
+            content.secondaryText = lease.activity
+        case .update:
+            content.text = "Update to Latest Build"
+            content.textProperties.color = busy ? .secondaryLabel : .tintColor
+            content.secondaryText = leaseUpdateStatus
+        case .automatic:
+            content.text = "Renew Automatically"
+            cell.selectionStyle = .none
+            cell.accessoryView = makeSwitch(lease.autoRenew) { on in
+                lease.autoRenew = on
+                if on { lease.requestReminderPermission(); lease.scheduleBackgroundRenewal() }
+            }
+        }
+    }
+
+    /// Under Update to Latest Build: download and install progress, or what the check found.
+    private var leaseUpdateStatus: String? {
+        didSet { leaseChanged() }
+    }
+
+    private var pickingPairingFile = false
+
+    private func leaseTapped(_ row: LeaseRow, at indexPath: IndexPath) {
+        let lease = LeaseService.shared
+        guard lease.activity == nil || row == .expires || row == .automatic else { return }
+        switch row {
+        case .expires, .automatic:
+            break
+        case .appleID:
+            if let account = lease.account {
+                let alert = UIAlertController(title: "Sign Out?", message: "\(account.email) won't be used to renew Mobile Studio any more.", preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+                alert.addAction(UIAlertAction(title: "Sign Out", style: .destructive) { _ in lease.signOut() })
+                present(alert, animated: true)
+            } else {
+                signInToApple()
+            }
+        case .pairing:
+            if lease.hasPairingFile {
+                let sheet = UIAlertController(title: "Pairing File", message: nil, preferredStyle: .actionSheet)
+                sheet.addAction(UIAlertAction(title: "Import Another…", style: .default) { [weak self] _ in self?.pickPairingFile() })
+                sheet.addAction(UIAlertAction(title: "Remove", style: .destructive) { _ in lease.removePairingFile() })
+                sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+                if let cell = tableView.cellForRow(at: indexPath) {
+                    sheet.popoverPresentationController?.sourceView = cell
+                    sheet.popoverPresentationController?.sourceRect = cell.bounds
+                }
+                present(sheet, animated: true)
+            } else {
+                pickPairingFile()
+            }
+        case .renew:
+            lease.renew { [weak self] result in
+                switch result {
+                case .success(let date):
+                    self?.showMessage("Renewed", "Mobile Studio now runs until \(LeaseService.dateText(date)).")
+                case .failure(let error):
+                    self?.showMessage("Couldn't Renew", error.message)
+                }
+            }
+        case .update:
+            leaseUpdateStatus = "Checking…"
+            lease.latestBuild { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    self.leaseUpdateStatus = nil
+                    self.showMessage("Couldn't Check", error.message)
+                case .success(let build):
+                    self.leaseUpdateStatus = lease.isCurrent(build) ? "Up to date" : nil
+                    self.offerUpdate(build)
+                }
+            }
+        }
+    }
+
+    private func offerUpdate(_ build: LeaseService.Build) {
+        let lease = LeaseService.shared
+        let current = lease.isCurrent(build)
+        let message = (current ? "This is the newest build: " : "The newest build: ")
+            + "\(build.title) (\(LeaseService.dateText(build.date))). Mobile Studio closes to install it; open it again afterwards. Turn on LocalDevVPN first."
+        let alert = UIAlertController(title: current ? "Up to Date" : "Update Mobile Studio?", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: current ? "OK" : "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: current ? "Reinstall" : "Install", style: .default) { [weak self] _ in
+            lease.update(to: build, progress: { stage, fraction in
+                self?.leaseUpdateStatus = "\(stage) \(Int(fraction * 100))%"
+            }, completion: { result in
+                self?.leaseUpdateStatus = nil
+                if case .failure(let error) = result { self?.showMessage("Couldn't Update", error.message) }
+            })
+        })
+        present(alert, animated: true)
+    }
+
+    private func signInToApple() {
+        let alert = UIAlertController(title: "Apple ID", message: "The Apple ID you sideloaded Mobile Studio with. Only Apple's sign-in tokens are kept, on this iPhone; the password isn't.", preferredStyle: .alert)
+        alert.addTextField { $0.placeholder = "Email"; $0.keyboardType = .emailAddress; $0.textContentType = .username; $0.autocapitalizationType = .none }
+        alert.addTextField { $0.placeholder = "Password"; $0.isSecureTextEntry = true; $0.textContentType = .password }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Sign In", style: .default) { [weak self, weak alert] _ in
+            let email = alert?.textFields?[0].text?.trimmingCharacters(in: .whitespaces) ?? ""
+            let password = alert?.textFields?[1].text ?? ""
+            guard !email.isEmpty, !password.isEmpty else { return }
+            LeaseService.shared.signIn(email: email, password: password, askCode: { method, phones in
+                self?.askTwoFactorCode(method: method, phones: phones)
+            }, completion: { result in
+                switch result {
+                case .success:
+                    LeaseService.shared.requestReminderPermission()
+                    LeaseService.shared.scheduleBackgroundRenewal()
+                case .failure(let error):
+                    self?.showMessage("Couldn't Sign In", error.message)
+                }
+            })
+        })
+        present(alert, animated: true)
+    }
+
+    /// Called off the main thread while signing in: shows a prompt and waits for the code.
+    private func askTwoFactorCode(method: String, phones: [(id: Int, number: String)]) -> String? {
+        let answered = DispatchSemaphore(value: 0)
+        var answer: String?
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { answered.signal(); return }
+            let message = method == "sms" ? "Enter the code texted to your phone." : "Enter the code shown on your trusted devices (this iPhone may show it too)."
+            let alert = UIAlertController(title: "Verification Code", message: message, preferredStyle: .alert)
+            alert.addTextField { $0.placeholder = "123456"; $0.keyboardType = .numberPad; $0.textContentType = .oneTimeCode }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in answered.signal() })
+            if method != "sms", let phone = phones.first {
+                alert.addAction(UIAlertAction(title: "Text \(phone.number) Instead", style: .default) { _ in
+                    answer = "sms:\(phone.id)"
+                    answered.signal()
+                })
+            }
+            alert.addAction(UIAlertAction(title: "Verify", style: .default) { [weak alert] _ in
+                answer = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespaces)
+                answered.signal()
+            })
+            (self.presentedViewController ?? self).present(alert, animated: true)
+        }
+        answered.wait()
+        return answer
+    }
+
+    private func pickPairingFile() {
+        pickingPairingFile = true
+        let types = [UTType(filenameExtension: "plist"), UTType(filenameExtension: "mobiledevicepairing"), UTType.data].compactMap { $0 }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
+
+    fileprivate func importPicked(_ data: Data) {
+        guard pickingPairingFile else { return importCertificate(data) }
+        pickingPairingFile = false
+        do {
+            try LeaseService.shared.importPairingFile(data)
+        } catch {
+            showMessage("Couldn't Import", (error as? LeaseError)?.message ?? error.localizedDescription)
         }
     }
 
@@ -906,7 +1126,11 @@ final class SettingsViewController: UITableViewController {
 
 extension SettingsViewController: UIDocumentPickerDelegate {
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard let url = urls.first, let data = try? Data(contentsOf: url) else { return }
-        importCertificate(data)
+        guard let url = urls.first, let data = try? Data(contentsOf: url) else { pickingPairingFile = false; return }
+        importPicked(data)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        pickingPairingFile = false
     }
 }

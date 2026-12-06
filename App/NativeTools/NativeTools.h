@@ -24,6 +24,14 @@ int dc_native_tools_sign_library(const char *path, const char *identifier, char 
  * 1 for a reason. Both go to `out`. */
 int dc_native_tools_certificate_team(const void *p12, size_t length, const char *password, char *out, size_t capacity);
 
+/* Keeping Mobile Studio installed (NativeTools/prepare/src/lease.rs): runs one JSON request and
+ * returns the JSON reply, freed with dc_lease_free. Blocks: call it off the main thread. The
+ * callback is asked questions (the 2FA code) and told progress, as JSON; it writes an answer to
+ * `reply` and returns 0, or returns nonzero to cancel. */
+typedef int (*dc_lease_callback)(void *context, const char *event, char *reply, size_t capacity);
+char *dc_lease_call(const char *request, dc_lease_callback callback, void *context);
+void dc_lease_free(char *reply);
+
 #ifdef __cplusplus
 }
 #endif

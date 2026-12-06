@@ -66,6 +66,17 @@ enum SigningCertificate {
         p12.withUnsafeBytes { dc_native_tools_set_certificate($0.baseAddress, $0.count, json["password"] ?? "") }
     }
 
+    /// The stored .p12 and its password (to sign a new build of Mobile Studio with).
+    static func stored() -> (p12: Data, password: String)? {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                    kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let blob = result as? Data,
+              let json = try? JSONSerialization.jsonObject(with: blob) as? [String: String],
+              let p12 = json["p12"].flatMap({ Data(base64Encoded: $0) }) else { return nil }
+        return (p12, json["password"] ?? "")
+    }
+
     private static func teamID(of data: Data, password: String) throws -> String {
         var out = [CChar](repeating: 0, count: 512)
         let status = data.withUnsafeBytes { dc_native_tools_certificate_team($0.baseAddress, $0.count, password, &out, out.count) }

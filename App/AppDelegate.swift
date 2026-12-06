@@ -13,6 +13,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         AICompletionService.shared.start()
         AutomationServer.shared.applySetting()
         SigningCertificate.load()
+        LeaseService.shared.registerBackgroundTask()
+        LeaseService.shared.scheduleReminders()
+        LeaseService.shared.scheduleBackgroundRenewal()
         return true
     }
 
@@ -152,6 +155,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             UIApplication.shared.endBackgroundTask(task)
             task = .invalid
         }
+    }
+
+    /// Renews Mobile Studio's lease when it's nearly up and it can (Settings › About › Keep Installed).
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        LeaseService.shared.adoptDroppedPairingFile()
+        LeaseService.shared.renewIfDue()
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
