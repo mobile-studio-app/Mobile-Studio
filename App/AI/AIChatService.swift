@@ -861,7 +861,7 @@ final class LlamaChatEngine {
 
     /// The answer with the draft model guessing ahead (see `draftModel`). The prompt is read by both;
     /// `sampler` is this model's, so each token kept is the one it would have written itself.
-    private func speculate(ctx: OpaquePointer, vocab: OpaquePointer, sampler: UnsafeMutablePointer<llama_sampler>, maxTokens: Int,
+    private func speculate(ctx: OpaquePointer, vocab: OpaquePointer, sampler: UnsafeMutablePointer<llama_sampler>?, maxTokens: Int,
                            thinking: Bool, stop: [String], cancel: CompletionCancel, onText: (String) -> Void,
                            promptTokens: Int, dropped: Int) throws -> ChatReply {
         guard let dctx = draftContext else { throw Self.error("\(model.name)'s draft model isn't loaded.") }
