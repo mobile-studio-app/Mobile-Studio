@@ -123,7 +123,8 @@ final class LeaseService {
         activity = "Signing in…"
         let team = SigningCertificate.appTeam
         queue.async {
-            let reply = self.call(["op": "login", "email": email, "password": password]) { event in
+            let reply = self.call(["op": "login", "email": email, "password": password,
+                                   "dataDir": self.leaseDirectory.appendingPathComponent("anisette").path]) { event in
                 guard event["type"] as? String == "code" else { return "" }
                 let phones = (event["phones"] as? [[String: Any]] ?? []).map { (id: $0["id"] as? Int ?? 1, number: $0["number"] as? String ?? "") }
                 return askCode(event["method"] as? String ?? "device", phones)
