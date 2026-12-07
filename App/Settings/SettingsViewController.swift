@@ -806,27 +806,40 @@ final class SettingsViewController: UITableViewController {
     }
 
     private func offerUpdate(_ build: LeaseService.Build) {
-        let lease = LeaseService.shared
-        let current = lease.isCurrent(build)
+        let current = LeaseService.shared.isCurrent(build)
         let message = (current ? "This is the newest build: " : "The newest build: ")
-            + "\(build.title) (\(LeaseService.dateText(build.date))). Mobile Studio closes to install it; open it again afterwards. Turn on LocalDevVPN first."
+            + "\(build.title) (\(LeaseService.dateText(build.date))). It downloads first; then Mobile Studio asks you to turn on LocalDevVPN, "
+            + "and closes to install it. Open it again afterwards."
         let alert = UIAlertController(title: current ? "Up to Date" : "Update Mobile Studio?", message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: current ? "OK" : "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: current ? "Reinstall" : "Install", style: .default) { [weak self] _ in
-            lease.update(to: build, progress: { stage, fraction in
-                self?.leaseUpdateStatus = "\(stage) \(Int(fraction * 100))%"
-            }, completion: { result in
-                self?.leaseUpdateStatus = nil
-                guard case .failure(let error) = result, let self else { return }
-                guard SigningCertificate.stored() == nil else { return self.showMessage("Couldn't Update", error.message) }
-                // No certificate: import it from here.
-                let alert = UIAlertController(title: "Couldn't Update", message: error.message, preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-                alert.addAction(UIAlertAction(title: "Import Certificate…", style: .default) { [weak self] _ in self?.pickCertificate() })
-                self.present(alert, animated: true)
-            })
+            self?.installUpdate(build)
         })
         present(alert, animated: true)
+    }
+
+    /// Downloads and installs `build`; when it's downloaded but LocalDevVPN is off, asks for it and
+    /// installs the downloaded build when asked again.
+    private func installUpdate(_ build: LeaseService.Build) {
+        LeaseService.shared.update(to: build, progress: { [weak self] stage, fraction in
+            self?.leaseUpdateStatus = "\(stage) \(Int(fraction * 100))%"
+        }, completion: { [weak self] result in
+            guard let self else { return }
+            self.leaseUpdateStatus = nil
+            guard case .failure(let error) = result else { return }
+            if error.needsTunnel {
+                let alert = UIAlertController(title: "Downloaded", message: error.message, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "Later", style: .cancel))
+                alert.addAction(UIAlertAction(title: "Install", style: .default) { [weak self] _ in self?.installUpdate(build) })
+                return self.present(alert, animated: true)
+            }
+            guard SigningCertificate.stored() == nil else { return self.showMessage("Couldn't Update", error.message) }
+            // No certificate: import it from here.
+            let alert = UIAlertController(title: "Couldn't Update", message: error.message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Import Certificate…", style: .default) { [weak self] _ in self?.pickCertificate() })
+            self.present(alert, animated: true)
+        })
     }
 
     private func signInToApple() {

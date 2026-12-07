@@ -5,6 +5,7 @@
 ### Keep Installed
 - **A signing certificate that's gone from the Keychain no longer shows as imported.** Reinstalling Mobile Studio can clear the Keychain while settings stay, so Settings showed a team but Update to Latest Build said to import the certificate. Settings now says Import Again…, and the update error explains it, with an Import Certificate… button.
 - **Importing a certificate after closing the pairing file picker works**: a picked file is now told apart by what's in it, so it's no longer taken for a pairing file ("That isn't a pairing file").
+- **Update to Latest Build downloads first, then asks for LocalDevVPN.** The download no longer needs LocalDevVPN on (with it on, it could fail with "A TLS error caused the secure connection to fail"); when the build is downloaded and LocalDevVPN is off, Mobile Studio keeps it and asks you to turn it on and tap Install. A failed download is tried again once, and says which server and error it was.
 
 ## 0.4.1
 

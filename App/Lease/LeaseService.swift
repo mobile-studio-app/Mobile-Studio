@@ -306,6 +306,10 @@ final class LeaseService {
                 ? "The certificate you imported is no longer on this iPhone (reinstalling Mobile Studio can clear it). Updating signs the new build with it: " + how
                 : "Updating signs the new build with your certificate: " + how)))
         }
+        // Downloaded already (LocalDevVPN was off when it finished): straight to installing.
+        if let held = downloaded, held.run == build.run, FileManager.default.fileExists(atPath: held.file.path) {
+            return install(held.file, build, account, certificate, progress: progress, completion: completion)
+        }
         activity = "Downloading…"
         // nightly.link serves a public repository's Actions artifacts without a GitHub sign-in.
         let url = URL(string: "https://nightly.link/\(Self.repository)/actions/runs/\(build.run)/MobileStudio-ipa.zip")!
@@ -313,36 +317,57 @@ final class LeaseService {
             guard let file else {
                 return self.finish(.failure(LeaseError(error ?? "The build couldn't be downloaded.")), completion)
             }
-            self.queue.async {
-                let work = FileManager.default.temporaryDirectory.appendingPathComponent("update", isDirectory: true)
-                defer { try? FileManager.default.removeItem(at: file); try? FileManager.default.removeItem(at: work) }
-                DispatchQueue.main.async { self.activity = "Installing…" }
-                let unpacked = self.call(["op": "unpack", "ipa": file.path, "into": work.path])
-                guard let app = unpacked["app"] as? String else {
-                    return self.finish(.failure(LeaseError(unpacked["error"] as? String ?? "The build couldn't be unpacked.")), completion)
-                }
-                var request = self.appleRequest(account, ["op": "update", "app": app, "bundleId": self.bundleID,
-                                                          "p12": certificate.p12.base64EncodedString(), "password": certificate.password])
-                request.merge(self.phoneRequest()) { a, _ in a }
-                let reply = self.call(request) { event in
-                    if event["type"] as? String == "progress" {
-                        let stage = event["stage"] as? String ?? ""
-                        let fraction = event["fraction"] as? Double ?? 0
-                        DispatchQueue.main.async { progress(stage, fraction) }
-                    }
-                    return ""
-                }
-                if let error = reply["error"] as? String {
-                    self.lastOutcome = "Couldn't update: \(error)"
-                    return self.finish(.failure(LeaseError(error)), completion)
-                }
-                // Usually iOS has closed the app by now. The new build comes with a new profile.
-                UserDefaults.standard.set(Date().addingTimeInterval(7 * 86400), forKey: "lease.renewedUntil")
-                self.lastOutcome = "Updated to \(build.title)"
-                self.finish(.success(()), completion)
-            }
+            self.downloaded = (build.run, file)
+            self.install(file, build, account, certificate, progress: progress, completion: completion)
         }
         download.start(url)
+    }
+
+    /// A build downloaded but not yet installed (its run and file), kept until it's installed.
+    private var downloaded: (run: Int, file: URL)?
+
+    /// Installs a downloaded build. If the phone can't be reached (LocalDevVPN is off), the build is
+    /// kept and the error says so (needsTunnel): turning LocalDevVPN on and updating again installs it.
+    private func install(_ file: URL, _ build: Build, _ account: Account, _ certificate: (p12: Data, password: String),
+                         progress: @escaping (String, Double) -> Void, completion: @escaping (Result<Void, LeaseError>) -> Void) {
+        DispatchQueue.main.async { self.activity = "Connecting…" }
+        self.queue.async {
+            var phone = self.phoneRequest()
+            phone["op"] = "probe"
+            if self.call(phone)["error"] is String {
+                return self.finish(.failure(LeaseError("The new build is downloaded. Turn on LocalDevVPN, then install it.", needsTunnel: true)), completion)
+            }
+            let work = FileManager.default.temporaryDirectory.appendingPathComponent("update", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: work) }
+            DispatchQueue.main.async { self.activity = "Installing…" }
+            let unpacked = self.call(["op": "unpack", "ipa": file.path, "into": work.path])
+            guard let app = unpacked["app"] as? String else {
+                try? FileManager.default.removeItem(at: file)
+                self.downloaded = nil
+                return self.finish(.failure(LeaseError(unpacked["error"] as? String ?? "The build couldn't be unpacked.")), completion)
+            }
+            var request = self.appleRequest(account, ["op": "update", "app": app, "bundleId": self.bundleID,
+                                                      "p12": certificate.p12.base64EncodedString(), "password": certificate.password])
+            request.merge(self.phoneRequest()) { a, _ in a }
+            let reply = self.call(request) { event in
+                if event["type"] as? String == "progress" {
+                    let stage = event["stage"] as? String ?? ""
+                    let fraction = event["fraction"] as? Double ?? 0
+                    DispatchQueue.main.async { progress(stage, fraction) }
+                }
+                return ""
+            }
+            if let error = reply["error"] as? String {
+                self.lastOutcome = "Couldn't update: \(error)"
+                return self.finish(.failure(LeaseError(error)), completion)
+            }
+            // Usually iOS has closed the app by now. The new build comes with a new profile.
+            try? FileManager.default.removeItem(at: file)
+            self.downloaded = nil
+            UserDefaults.standard.set(Date().addingTimeInterval(7 * 86400), forKey: "lease.renewedUntil")
+            self.lastOutcome = "Updated to \(build.title)"
+            self.finish(.success(()), completion)
+        }
     }
 
     // MARK: - Reminders
@@ -469,7 +494,9 @@ final class LeaseService {
 
 struct LeaseError: Error {
     let message: String
-    init(_ message: String) { self.message = message }
+    /// The build is downloaded, but the phone can't be reached to install it: LocalDevVPN is off.
+    var needsTunnel = false
+    init(_ message: String, needsTunnel: Bool = false) { self.message = message; self.needsTunnel = needsTunnel }
 }
 
 /// The port of the phone's Remote Pairing service, from its Bonjour advertisement
@@ -545,9 +572,14 @@ private final class Downloader: NSObject, URLSessionDownloadDelegate {
         self.done = done
     }
 
+    private var url: URL?
+    private var tries = 0
+
     func start(_ url: URL) {
+        self.url = url
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
         self.session = session   // the session keeps its delegate (self) until it's invalidated
+        tries += 1
         session.downloadTask(with: url).resume()
     }
 
@@ -573,7 +605,16 @@ private final class Downloader: NSObject, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error { finish(nil, error.localizedDescription) }
+        guard let error, !finished else { return }
+        // Tried once more (a connection that dropped), then the error, saying where it happened.
+        if tries < 2, let url {
+            session.invalidateAndCancel()
+            return DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.start(url) }
+        }
+        let host = (error as NSError).userInfo[NSURLErrorFailingURLErrorKey].flatMap { ($0 as? URL)?.host } ?? task.currentRequest?.url?.host ?? "GitHub"
+        finish(nil, "Downloading the build from \(host) failed: \(error.localizedDescription) (\((error as NSError).code))."
+            + ((error as NSError).code == NSURLErrorSecureConnectionFailed
+                ? " If LocalDevVPN is on, turn it off for the download: Mobile Studio asks for it when it's time to install." : ""))
     }
 
     private var finished = false
