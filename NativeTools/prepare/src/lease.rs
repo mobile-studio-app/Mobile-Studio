@@ -23,7 +23,7 @@ use idevice::remote_pairing::{connect_tls_psk_tunnel_native, RemotePairingClient
 use idevice::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
 use idevice::RsdService;
-use plume_core::auth::{Account, TwoFactorAction, TwoFactorMethod, TwoFactorRequest};
+use plume_core::auth::{Account, LoginState};
 use plume_core::developer::DeveloperSession;
 use apple_codesign::AppleCertificate;
 use plume_core::{AnisetteConfiguration, CertificateIdentity, MobileProvision};
@@ -84,29 +84,119 @@ fn anisette(request: &Value) -> Result<AnisetteConfiguration, String> {
 
 /// Signs in to Apple (with 2FA through the callback) and returns what's kept to use the
 /// developer services later without the password: the account's DSID and Xcode token.
+///
+/// This is plume_core's Account::login loop, with two changes. Waiting for the user's code
+/// happens off the async runtime (spawn_blocking): plume_core's loop asks for the code inline,
+/// which froze the runtime for as long as the prompt was up, and the request that makes Apple
+/// send the code didn't finish until sign-in was cancelled (the code arrived the moment it was).
+/// And each step is reported and has a time limit, so a stuck step says which it is.
 async fn login(request: &Value, asker: Asker) -> Result<Value, String> {
     let email = required(request, "email")?;
     let password = required(request, "password")?;
     let configuration = anisette(request)?;
-    let credentials = move || Ok((email.clone(), password.clone()));
-    let two_factor = move |request: TwoFactorRequest| -> Result<TwoFactorAction, String> {
-        let phones: Vec<Value> = request.trusted_phone_numbers.iter()
-            .map(|p| json!({ "id": p.id, "number": p.number_with_dial_code }))
-            .collect();
-        let method = if request.method == TwoFactorMethod::Sms { "sms" } else { "device" };
-        let answer = asker.ask(json!({ "type": "code", "method": method, "phones": phones }))
-            .filter(|a| !a.is_empty())
-            .ok_or_else(|| "Sign-in was cancelled.".to_string())?;
-        if let Some(id) = answer.strip_prefix("sms:") {
-            return Ok(TwoFactorAction::SendSms(id.parse().unwrap_or(1)));
-        }
-        Ok(TwoFactorAction::SubmitCode(answer))
-    };
-    let account = Account::login(credentials, two_factor, configuration).await.map_err(|e| e.to_string())?;
-    let session = DeveloperSession::using_account(account).await.map_err(|e| e.to_string())?;
-    let teams = session.qh_list_teams().await.map_err(|e| e.to_string())?;
+    let step = |text: &str| asker.tell(json!({ "type": "step", "text": text }));
+
+    step("Getting Apple's sign-in data…");
+    let mut account = timed(90, "getting sign-in data", Account::new(configuration)).await?;
+    step("Checking the password…");
+    let mut state = timed(45, "checking the password", account.login_email_pass(&email, &password)).await?;
+    let mut phones: Vec<Value> = Vec::new();
+    let mut phone_ids: Vec<u32> = Vec::new();
+
+    for _ in 0..16 {
+        state = match state {
+            LoginState::LoggedIn => break,
+            LoginState::NeedsExtraStep(extra) => {
+                if account.get_pet().is_some() { break; }
+                return Err(format!("Apple wants another step first ({extra}). Sign in at appleid.apple.com, then try again."));
+            }
+            LoginState::NeedsLogin => {
+                step("Signing in with the code…");
+                timed(45, "signing in with the code", account.login_email_pass(&email, &password)).await?
+            }
+            LoginState::NeedsDevice2FA => {
+                step("Asking Apple to send a code…");
+                timed(45, "asking for a code", account.send_2fa_to_devices()).await?
+            }
+            LoginState::NeedsSMS2FA => {
+                load_phones(&account, &mut phones, &mut phone_ids).await;
+                step("Asking Apple to text a code…");
+                let id = phone_ids.first().copied().unwrap_or(1);
+                timed(45, "asking for a text", account.send_sms_2fa_to_devices(id)).await?
+            }
+            LoginState::Needs2FAVerification => {
+                load_phones(&account, &mut phones, &mut phone_ids).await;
+                step("Waiting for the code…");
+                match ask_code(asker, "device", &phones).await? {
+                    Code::Sms(id) => {
+                        step("Asking Apple to text a code…");
+                        timed(45, "asking for a text", account.send_sms_2fa_to_devices(id)).await?
+                    }
+                    Code::Entered(code) => {
+                        step("Checking the code…");
+                        timed(45, "checking the code", account.verify_2fa(code)).await?
+                    }
+                }
+            }
+            LoginState::NeedsSMS2FAVerification(body) => {
+                step("Waiting for the texted code…");
+                match ask_code(asker, "sms", &phones).await? {
+                    Code::Sms(id) => {
+                        step("Asking Apple to text a code again…");
+                        timed(45, "asking for a text", account.send_sms_2fa_to_devices(id)).await?
+                    }
+                    Code::Entered(code) => {
+                        step("Checking the code…");
+                        timed(45, "checking the code", account.verify_sms_2fa(code, body)).await?
+                    }
+                }
+            }
+        };
+    }
+
+    step("Getting the developer token…");
+    let session = timed(45, "getting the developer token", DeveloperSession::using_account(account)).await?;
+    step("Reading your teams…");
+    let teams = timed(45, "reading your teams", session.qh_list_teams()).await?;
     let teams: Vec<Value> = teams.teams.iter().map(|t| json!({ "id": t.team_id, "name": t.name })).collect();
     Ok(json!({ "adsid": session.adsid(), "token": session.xcode_gs_token(), "teams": teams }))
+}
+
+enum Code {
+    Entered(String),
+    Sms(u32),
+}
+
+/// Asks the user for the 2FA code without holding up the runtime (see login).
+async fn ask_code(asker: Asker, method: &str, phones: &[Value]) -> Result<Code, String> {
+    let event = json!({ "type": "code", "method": method, "phones": phones });
+    let answer = tokio::task::spawn_blocking(move || asker.ask(event)).await
+        .map_err(|e| e.to_string())?
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "Sign-in was cancelled.".to_string())?;
+    Ok(match answer.strip_prefix("sms:") {
+        Some(id) => Code::Sms(id.parse().unwrap_or(1)),
+        None => Code::Entered(answer.chars().filter(|c| c.is_ascii_digit()).collect()),
+    })
+}
+
+/// The account's trusted phone numbers, for "Text me instead" (fetched once).
+async fn load_phones(account: &Account, phones: &mut Vec<Value>, ids: &mut Vec<u32>) {
+    if !phones.is_empty() { return; }
+    if let Ok(Ok(extras)) = tokio::time::timeout(Duration::from_secs(20), account.get_auth_extras()).await {
+        for p in extras.trusted_phone_numbers {
+            phones.push(json!({ "id": p.id, "number": p.number_with_dial_code }));
+            ids.push(p.id);
+        }
+    }
+}
+
+/// Runs one request to Apple with a time limit, naming the step if it fails.
+async fn timed<T, E: std::fmt::Display>(seconds: u64, what: &str, future: impl std::future::Future<Output = Result<T, E>>) -> Result<T, String> {
+    match tokio::time::timeout(Duration::from_secs(seconds), future).await {
+        Err(_) => Err(format!("Apple didn't answer within {seconds} s ({what}). Try again.")),
+        Ok(result) => result.map_err(|e| format!("{e} ({what})")),
+    }
 }
 
 async fn session(request: &Value) -> Result<DeveloperSession, String> {

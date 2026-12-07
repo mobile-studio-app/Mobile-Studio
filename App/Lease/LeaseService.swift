@@ -125,6 +125,10 @@ final class LeaseService {
         queue.async {
             let reply = self.call(["op": "login", "email": email, "password": password,
                                    "dataDir": self.leaseDirectory.appendingPathComponent("anisette").path]) { event in
+                if event["type"] as? String == "step", let text = event["text"] as? String {
+                    DispatchQueue.main.async { self.activity = text }
+                    return ""
+                }
                 guard event["type"] as? String == "code" else { return "" }
                 let phones = (event["phones"] as? [[String: Any]] ?? []).map { (id: $0["id"] as? Int ?? 1, number: $0["number"] as? String ?? "") }
                 return askCode(event["method"] as? String ?? "device", phones)

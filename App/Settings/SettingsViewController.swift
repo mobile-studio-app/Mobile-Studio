@@ -716,8 +716,12 @@ final class SettingsViewController: UITableViewController {
             }
         case .appleID:
             content.text = "Apple ID"
-            content.secondaryText = lease.account?.email ?? "Sign In…"
-            if lease.account == nil { content.secondaryTextProperties.color = .tintColor }
+            if lease.account == nil, let step = lease.activity {
+                content.secondaryText = step
+            } else {
+                content.secondaryText = lease.account?.email ?? "Sign In…"
+                if lease.account == nil { content.secondaryTextProperties.color = .tintColor }
+            }
         case .pairing:
             content.text = "Pairing File"
             content.secondaryText = lease.hasPairingFile ? "Imported" : "Import…"
@@ -853,8 +857,8 @@ final class SettingsViewController: UITableViewController {
             let alert = UIAlertController(title: "Verification Code", message: message, preferredStyle: .alert)
             alert.addTextField { $0.placeholder = "123456"; $0.keyboardType = .numberPad; $0.textContentType = .oneTimeCode }
             alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in answered.signal() })
-            if method != "sms", let phone = phones.first {
-                alert.addAction(UIAlertAction(title: "Text \(phone.number) Instead", style: .default) { _ in
+            if let phone = phones.first {
+                alert.addAction(UIAlertAction(title: method == "sms" ? "Text Me Again" : "Text \(phone.number) Instead", style: .default) { _ in
                     answer = "sms:\(phone.id)"
                     answered.signal()
                 })
