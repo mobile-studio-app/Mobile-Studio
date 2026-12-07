@@ -360,7 +360,7 @@ final class SettingsViewController: UITableViewController {
             if let team = SigningCertificate.team {
                 content.secondaryText = "Team \(team)"
             } else {
-                content.secondaryText = "Import…"
+                content.secondaryText = SigningCertificate.wasLost ? "Import Again…" : "Import…"
                 content.secondaryTextProperties.color = .tintColor
             }
         case .files:
@@ -817,7 +817,13 @@ final class SettingsViewController: UITableViewController {
                 self?.leaseUpdateStatus = "\(stage) \(Int(fraction * 100))%"
             }, completion: { result in
                 self?.leaseUpdateStatus = nil
-                if case .failure(let error) = result { self?.showMessage("Couldn't Update", error.message) }
+                guard case .failure(let error) = result, let self else { return }
+                guard SigningCertificate.stored() == nil else { return self.showMessage("Couldn't Update", error.message) }
+                // No certificate: import it from here.
+                let alert = UIAlertController(title: "Couldn't Update", message: error.message, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+                alert.addAction(UIAlertAction(title: "Import Certificate…", style: .default) { [weak self] _ in self?.pickCertificate() })
+                self.present(alert, animated: true)
             })
         })
         present(alert, animated: true)

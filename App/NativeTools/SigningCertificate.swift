@@ -10,11 +10,16 @@ enum SigningCertificate {
 
     private static let service = "com.duocode.signing-certificate"
     private static let teamKey = "signingCertificate.team"
+    private static let lostKey = "signingCertificate.lost"
 
     /// The imported certificate's team ID, or nil if there isn't one.
     static var team: String? { UserDefaults.standard.string(forKey: teamKey) }
 
     static var isImported: Bool { team != nil }
+
+    /// A certificate was imported, but it's gone from the Keychain (reinstalling Mobile Studio, or
+    /// installing it signed differently, can clear the Keychain while settings stay).
+    static var wasLost: Bool { UserDefaults.standard.bool(forKey: lostKey) }
 
     /// The team that signed DuoCode, from its provisioning profile.
     static let appTeam: String? = {
@@ -43,6 +48,7 @@ enum SigningCertificate {
         let status = SecItemAdd(add as CFDictionary, nil)
         guard status == errSecSuccess else { throw error("The certificate couldn't be saved (error \(status)).") }
         UserDefaults.standard.set(team, forKey: teamKey)
+        UserDefaults.standard.removeObject(forKey: lostKey)
         data.withUnsafeBytes { dc_native_tools_set_certificate($0.baseAddress, $0.count, password) }
         NotificationCenter.default.post(name: didChange, object: nil)
         return team
@@ -51,19 +57,22 @@ enum SigningCertificate {
     static func remove() {
         SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
         UserDefaults.standard.removeObject(forKey: teamKey)
+        UserDefaults.standard.removeObject(forKey: lostKey)
         dc_native_tools_set_certificate(nil, 0, nil)
         NotificationCenter.default.post(name: didChange, object: nil)
     }
 
-    /// Gives the stored certificate to the program runner (at launch).
+    /// Gives the stored certificate to the program runner (at launch). If it's gone from the
+    /// Keychain, Settings stops showing it as imported and says it needs importing again.
     static func load() {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                                    kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let blob = result as? Data,
-              let json = try? JSONSerialization.jsonObject(with: blob) as? [String: String],
-              let p12 = json["p12"].flatMap({ Data(base64Encoded: $0) }) else { return }
-        p12.withUnsafeBytes { dc_native_tools_set_certificate($0.baseAddress, $0.count, json["password"] ?? "") }
+        guard let certificate = stored() else {
+            if team != nil {
+                UserDefaults.standard.removeObject(forKey: teamKey)
+                UserDefaults.standard.set(true, forKey: lostKey)
+            }
+            return
+        }
+        certificate.p12.withUnsafeBytes { dc_native_tools_set_certificate($0.baseAddress, $0.count, certificate.password) }
     }
 
     /// The stored .p12 and its password (to sign a new build of Mobile Studio with).

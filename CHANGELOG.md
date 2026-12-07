@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Keep Installed
+- **A signing certificate that's gone from the Keychain no longer shows as imported.** Reinstalling Mobile Studio can clear the Keychain while settings stay, so Settings showed a team but Update to Latest Build said to import the certificate. Settings now says Import Again…, and the update error explains it, with an Import Certificate… button.
+
 ## 0.4.1
 
 ### Chat

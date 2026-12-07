@@ -301,7 +301,10 @@ final class LeaseService {
         guard let account else { return completion(.failure(LeaseError("Sign in with your Apple ID first."))) }
         guard hasPairingFile else { return completion(.failure(LeaseError("Import a pairing file first."))) }
         guard let certificate = SigningCertificate.stored() else {
-            return completion(.failure(LeaseError("Updating signs the new build with your certificate: import it in Settings › Running › Programs from Extensions (in Plume Impactor, Settings › Export P12).")))
+            let how = "import it in Settings › Running › Programs from Extensions (in Plume Impactor, Settings › Export P12)."
+            return completion(.failure(LeaseError(SigningCertificate.wasLost || SigningCertificate.isImported
+                ? "The certificate you imported is no longer on this iPhone (reinstalling Mobile Studio can clear it). Updating signs the new build with it: " + how
+                : "Updating signs the new build with your certificate: " + how)))
         }
         activity = "Downloading…"
         // nightly.link serves a public repository's Actions artifacts without a GitHub sign-in.
