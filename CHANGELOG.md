@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.0
+
+### Keep Installed
+- **Mobile Studio renews its own 7-day lease.** Settings › About › Keep Installed: sign in with the Apple ID you sideload with (or take over Plume Impactor's sign-in from your computer), import a remote pairing file made once on a computer, and with LocalDevVPN on, Renew Now gets a fresh profile from Apple and installs it. Mobile Studio keeps running; nothing is reinstalled.
+- **Renew Automatically** renews when under 3 days are left, when you open Mobile Studio (or in the background while LocalDevVPN stays on), and notifications remind you before the lease runs out.
+- **Update to Latest Build** downloads the newest build, signs it like your copy (with the certificate from Programs from Extensions) and installs it over itself.
+
+### AI
+- **Four tiers: Nano, Light, Standard and Smart**, chosen separately for Chat, code suggestions, merge conflicts and the agent's subagents. Smart (Qwen3.5 9B) is meant for 12 GB phones. The models are new: LFM3, Qwen3.5, Gemma 4 and SmolLM3 replace the outdated ones. Cloud models are still there as an extra.
+- Models that don't fit the phone's memory say so instead of crashing.
+- **Context cache**: the agent's long-term memory on storage (2 GB by default, up to 10 GB). Older messages move there instead of being summarised, and the agent can look them up again.
+- **Faster answers** (experimental): a small draft model guesses ahead and the chat model checks its guesses (speculative decoding).
+
+### Chat agent
+- **Tool calls work in any format** models write them in, and the agent has full file tools: create, delete, read whole files, insert at a line and more. Subagents can run on Apple Intelligence.
+- **Saved chats**, kept apart from the context cache.
+- **Review and undo** the agent's changes, file by file.
+- **It sees and plays the running game**: it can look at the screen (with a vision model, or a cloud model) and send keys, taps and gamepad input.
+
+### Editor
+- **Edit with AI** (⌘I): describe a change to the selection and review it as a diff before accepting.
+- **VS Code's context menu** on right-click, or holding a finger in one spot.
+- **@-mentions** add files to a chat message, and Source Control can write the **commit message** for you.
+
+### Fixes
+- LÖVE games draw from a display link, so touches reach both the game and the app.
+
 ## 0.3.1
 
 ### Fixes
