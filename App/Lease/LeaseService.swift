@@ -186,12 +186,32 @@ final class LeaseService {
     /// file sharing) under one of the names sideloading tools use, out of the projects.
     func adoptDroppedPairingFile() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        adoptDroppedAccount(documents.appendingPathComponent(".mobilestudio-account.json"))
         for name in ["rpPairingFile.plist", "pairingFile.plist", "RPPairingFile.plist", "pairing.plist"] {
             let url = documents.appendingPathComponent(name)
             guard let data = try? Data(contentsOf: url), (try? importPairingFile(data)) != nil else { continue }
             try? FileManager.default.removeItem(at: url)
             return
         }
+    }
+
+    /// Takes over a sign-in made on a computer (Plume Impactor's saved account: the DSID, Xcode
+    /// token and team, with the anisette state it was made with, so Apple sees the same device),
+    /// copied into Mobile Studio's folder as `.mobilestudio-account.json`. It goes to the Keychain
+    /// and the file is deleted.
+    private func adoptDroppedAccount(_ url: URL) {
+        guard let data = try? Data(contentsOf: url) else { return }
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
+              let adsid = json["adsid"], let token = json["token"] else { return }
+        if let state = json["anisetteState"].flatMap({ Data(base64Encoded: $0) }) {
+            let directory = leaseDirectory.appendingPathComponent("anisette", isDirectory: true)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? state.write(to: directory.appendingPathComponent("state.plist"), options: .atomic)
+        }
+        save(Account(email: json["email"] ?? "Apple ID", adsid: adsid, token: token, team: json["team"] ?? SigningCertificate.appTeam))
+        lastOutcome = "Signed in with the Apple ID from your computer"
+        DispatchQueue.main.async { self.scheduleReminders(); self.scheduleBackgroundRenewal() }
     }
 
     // MARK: - Renewing

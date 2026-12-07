@@ -195,7 +195,14 @@ async fn load_phones(account: &Account, phones: &mut Vec<Value>, ids: &mut Vec<u
 async fn timed<T, E: std::fmt::Display>(seconds: u64, what: &str, future: impl std::future::Future<Output = Result<T, E>>) -> Result<T, String> {
     match tokio::time::timeout(Duration::from_secs(seconds), future).await {
         Err(_) => Err(format!("Apple didn't answer within {seconds} s ({what}). Try again.")),
-        Ok(result) => result.map_err(|e| format!("{e} ({what})")),
+        Ok(result) => result.map_err(|e| {
+            let message = e.to_string();
+            if message.contains("error 423") {
+                "Apple has stopped texting codes to this account for now (too many were asked for). Try again in a few hours.".to_string()
+            } else {
+                format!("{message} ({what})")
+            }
+        }),
     }
 }
 
