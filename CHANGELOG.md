@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Games
+- **On-screen controller for testing games.** The controller button in the game's bar brings up a D-pad, A, B, X, Y, Start and Select over the game (over the console, on a phone in portrait). They press keys (arrows, space, x, z, c, return, escape), which the game sees in love.keypressed and love.keyboard.isDown; hold a button to change its key. The Keys switch turns it into a gamepad (buttons and the left stick) for games that use one.
+
 ### Keep Installed
 - **A signing certificate that's gone from the Keychain no longer shows as imported.** Reinstalling Mobile Studio can clear the Keychain while settings stay, so Settings showed a team but Update to Latest Build said to import the certificate. Settings now says Import Again…, and the update error explains it, with an Import Certificate… button.
 - **Importing a certificate after closing the pairing file picker works**: a picked file is now told apart by what's in it, so it's no longer taken for a pairing file ("That isn't a pairing file").

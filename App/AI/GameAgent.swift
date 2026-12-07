@@ -41,6 +41,15 @@ final class GameAgent {
         run(op, args, timeout: min(60, max(0, seconds)) + 5, completion: completion)
     }
 
+    /// Input from the on-screen controller (GameControllerView): sent straight away with no answer
+    /// waited for (id 0, which handle() drops), so a held button costs nothing while it's held.
+    func control(_ command: [String: Any]) {
+        guard gameRunning?() == true, let send, let op = command["op"] as? String, let allowed = Self.ops[op] else { return }
+        var args: [String: Any] = ["id": 0, "op": op]
+        for (key, value) in command where allowed.contains(key) { args[key] = value }
+        send("agent:" + Self.lua(args))
+    }
+
     /// A screenshot of the game: { image (JPEG, base64, at most `maxSide` pixels a side), width,
     /// height (the game's own coordinates, which input uses) } or { error }.
     func look(maxSide: CGFloat = 1024, completion: @escaping ([String: Any]) -> Void) {

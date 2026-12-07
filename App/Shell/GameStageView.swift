@@ -6,13 +6,30 @@ final class GameStageView: UIView, UITextFieldDelegate {
     let gamePane = GamePaneView()
     let controlBar = GameControlBar()
     let console = UITextView()
+    /// The on-screen controller, over the game and console when it's shown.
+    let controller = GameControllerView()
     /// Console input for programs that read it (plain Lua, Python).
     let inputField = VSTextField(placeholder: "Input: type a line and press Return")
     var onInput: ((String) -> Void)?
 
     /// false for console programs, which have nothing to draw: the console fills the stage.
     var showsGamePane = true {
-        didSet { setNeedsLayout() }
+        didSet {
+            controlBar.setControllerAvailable(showsGamePane)
+            // Hidden for console programs; a game gets it back as it was last left.
+            isControllerVisible = showsGamePane && UserDefaults.standard.bool(forKey: "gameController.visible")
+            setNeedsLayout()
+        }
+    }
+
+    /// Whether the on-screen controller is up. Remembered between runs.
+    var isControllerVisible = UserDefaults.standard.bool(forKey: "gameController.visible") {
+        didSet {
+            if !isControllerVisible { controller.releaseAll() }
+            if showsGamePane { UserDefaults.standard.set(isControllerVisible, forKey: "gameController.visible") }
+            controlBar.setControllerVisible(isControllerVisible)
+            setNeedsLayout()
+        }
     }
 
     /// How much of the stage's bottom the keyboard covers; the console and its input move above it.
@@ -82,7 +99,9 @@ final class GameStageView: UIView, UITextFieldDelegate {
         addSubview(gamePane)
         addSubview(console)
         addSubview(inputField)
+        addSubview(controller)
         addSubview(controlBar)
+        controlBar.setControllerVisible(isControllerVisible)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -106,6 +125,13 @@ final class GameStageView: UIView, UITextFieldDelegate {
         console.frame = CGRect(x: 0, y: consoleTop, width: b.width, height: consoleHeight)
         console.alpha = (isConsoleVisible || !showsGamePane) ? 1 : 0
         inputField.frame = CGRect(x: 4, y: consoleTop + consoleHeight + 4, width: max(0, b.width - 8), height: 26)
+        // Over the game and the console below the bar (a phone in portrait keeps the game clear),
+        // or over the game when there's nothing below it.
+        controller.isHidden = !(isControllerVisible && showsGamePane)
+        let below = b.height - consoleTop
+        controller.frame = below >= 180
+            ? CGRect(x: 0, y: consoleTop, width: b.width, height: below)
+            : CGRect(x: 0, y: 0, width: b.width, height: gameHeight)
     }
 
     /// Return sends the line and keeps the keyboard up, like a terminal.
@@ -129,6 +155,7 @@ final class GameControlBar: UIView {
     var onSwap: (() -> Void)?
     var onToggleMaximize: (() -> Void)?
     var onStop: (() -> Void)?
+    var onToggleController: (() -> Void)?
 
     private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
     private let statusDot = UIView()
@@ -138,6 +165,7 @@ final class GameControlBar: UIView {
     private let swapButton = UIButton(type: .system)
     private let maximizeButton = UIButton(type: .system)
     private let stopButton = UIButton(type: .system)
+    private let controllerButton = UIButton(type: .system)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -165,6 +193,7 @@ final class GameControlBar: UIView {
         setup(swapButton, systemName: "rectangle.2.swap", label: "Swap panes", action: #selector(swapTapped))
         setup(maximizeButton, systemName: "arrow.up.left.and.arrow.down.right", label: "Maximize game", action: #selector(maximizeTapped))
         setup(stopButton, systemName: "stop.fill", label: "Stop", action: #selector(stopTapped))
+        setup(controllerButton, systemName: "gamecontroller", label: "On-screen controller", action: #selector(controllerTapped))
         stopButton.configuration?.baseForegroundColor = .white
         stopButton.configuration?.background.backgroundColor = UIColor(red: 0.85, green: 0.22, blue: 0.25, alpha: 0.95)
 
@@ -173,7 +202,7 @@ final class GameControlBar: UIView {
         titleStack.spacing = 7
         titleStack.alignment = .center
 
-        let buttons = UIStackView(arrangedSubviews: [restartButton, consoleButton, swapButton, maximizeButton, stopButton])
+        let buttons = UIStackView(arrangedSubviews: [controllerButton, restartButton, consoleButton, swapButton, maximizeButton, stopButton])
         buttons.axis = .horizontal
         buttons.spacing = 6
         buttons.alignment = .center
@@ -229,6 +258,20 @@ final class GameControlBar: UIView {
         titleLabel.text = title
     }
 
+    func setControllerVisible(_ visible: Bool) {
+        controllerButton.configuration?.image = UIImage(systemName: visible ? "gamecontroller.fill" : "gamecontroller",
+                                                        withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
+        controllerButton.configuration?.baseForegroundColor = visible ? UIColor(red: 0.35, green: 0.75, blue: 1.0, alpha: 1) : UIColor(white: 0.85, alpha: 1)
+        controllerButton.accessibilityLabel = visible ? "Hide on-screen controller" : "Show on-screen controller"
+    }
+
+    /// Console programs have nothing to control.
+    private var controllerAvailable = true
+    func setControllerAvailable(_ available: Bool) {
+        controllerAvailable = available
+        controllerButton.isHidden = !available
+    }
+
     func setConsoleVisible(_ visible: Bool) {
         consoleButton.configuration?.image = UIImage(systemName: visible ? "terminal.fill" : "terminal",
                                                      withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold))
@@ -249,6 +292,7 @@ final class GameControlBar: UIView {
         stopButton.accessibilityLabel = stopped ? "Close game panel" : "Stop"
         restartButton.isHidden = stopped
         maximizeButton.isHidden = stopped
+        controllerButton.isHidden = stopped || !controllerAvailable
     }
 
     func setMaximized(_ maximized: Bool) {
@@ -259,6 +303,10 @@ final class GameControlBar: UIView {
     }
 
     @objc private func restartTapped() { onRestart?() }
+    @objc private func controllerTapped() {
+        UISelectionFeedbackGenerator().selectionChanged()
+        onToggleController?()
+    }
     @objc private func consoleTapped() { onToggleConsole?() }
     @objc private func swapTapped() { onSwap?() }
     @objc private func maximizeTapped() { onToggleMaximize?() }

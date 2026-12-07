@@ -370,6 +370,28 @@ final class IDEViewController: UIViewController, DuoLayoutManagerDelegate, UIGes
         }
         bar.setConsoleVisible(gameStage.isConsoleVisible)
         bar.setMaximized(false)
+
+        // The on-screen controller: its buttons reach the game as the Chat agent's input does.
+        bar.onToggleController = { [weak self] in
+            guard let self else { return }
+            self.gameStage.isControllerVisible.toggle()
+        }
+        gameStage.controller.send = { command in GameAgent.shared.control(command) }
+        gameStage.controller.onChooseKey = { [weak self] button, current, done in
+            let alert = UIAlertController(title: "\(button) Button",
+                                          message: "The key it presses, by LÖVE's name for it: space, return, z, lshift, escape…",
+                                          preferredStyle: .alert)
+            alert.addTextField { field in
+                field.text = current
+                field.autocapitalizationType = .none
+                field.autocorrectionType = .no
+                field.clearButtonMode = .whileEditing
+            }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Reset", style: .destructive) { _ in done("") })
+            alert.addAction(UIAlertAction(title: "Save", style: .default) { [weak alert] _ in done(alert?.textFields?.first?.text ?? "") })
+            self?.present(alert, animated: true)
+        }
     }
 
     /// The status bar's bottom edge: down into the home indicator's area, so the bar isn't 22 points
@@ -1196,6 +1218,7 @@ extension IDEViewController: RuntimeHostDelegate {
         endDebugSession()
         ProgramRunCapture.shared.exited(code: code)
         GameAgent.shared.gameEnded()
+        gameStage.controller.releaseAll()
         let failed = code != 0 || runHadError
         if failed && !stopRequested {
             // Keep the stage (and its console) open so the failure can be read.
