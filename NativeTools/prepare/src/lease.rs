@@ -98,6 +98,7 @@ async fn login(request: &Value, asker: Asker) -> Result<Value, String> {
 
     step("Getting Apple's sign-in data…");
     let mut account = timed(90, "getting sign-in data", Account::new(configuration)).await?;
+    account.client = apple_client()?;
     step("Checking the password…");
     let mut state = timed(45, "checking the password", account.login_email_pass(&email, &password)).await?;
     let mut phones: Vec<Value> = Vec::new();
@@ -160,6 +161,22 @@ async fn login(request: &Value, asker: Asker) -> Result<Value, String> {
     let teams = timed(45, "reading your teams", session.qh_list_teams()).await?;
     let teams: Vec<Value> = teams.teams.iter().map(|t| json!({ "id": t.team_id, "name": t.name })).collect();
     Ok(json!({ "adsid": session.adsid(), "token": session.xcode_gs_token(), "teams": teams }))
+}
+
+/// The connection to Apple for signing in: like plume_core's, but HTTP/1.1 and a new connection
+/// for every request. On iOS plume_core's client spoke HTTP/2 and kept connections open, and Apple
+/// held back each 2FA code until that connection was used again or closed (the code arrived the
+/// moment the next one was asked for, or sign-in was cancelled). Impactor on Windows, where 2FA
+/// works, uses HTTP/1.1.
+fn apple_client() -> Result<reqwest::Client, String> {
+    const APPLE_ROOT: &[u8] = include_bytes!("apple_root.der");
+    reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_der(APPLE_ROOT).map_err(|e| e.to_string())?)
+        .http1_only()
+        .http1_title_case_headers()
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|e| format!("The connection to Apple couldn't be set up: {e}"))
 }
 
 enum Code {

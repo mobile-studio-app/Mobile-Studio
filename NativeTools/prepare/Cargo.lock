@@ -1491,6 +1491,7 @@ dependencies = [
  "p12-keystore",
  "plume_core",
  "plume_utils",
+ "reqwest 0.13.5",
  "rustls",
  "serde_json",
  "tokio",

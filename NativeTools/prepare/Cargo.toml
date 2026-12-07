@@ -27,6 +27,8 @@ idevice = { git = "https://github.com/jkcoxson/idevice", rev = "5171e34e3a236842
 ] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "net", "fs", "time", "sync"] }
 serde_json = "1"
+# Signing in connects to Apple with its own HTTP/1.1 client (see lease.rs, apple_client).
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 # The TLS library Apple sign-in and the tunnel use: told to use ring at the start (see lease.rs).
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 base64 = "0.22"
