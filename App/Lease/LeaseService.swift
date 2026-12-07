@@ -311,10 +311,36 @@ final class LeaseService {
             return install(held.file, build, account, certificate, progress: progress, completion: completion)
         }
         activity = "Downloading…"
-        // nightly.link serves a public repository's Actions artifacts without a GitHub sign-in.
-        let url = URL(string: "https://nightly.link/\(Self.repository)/actions/runs/\(build.run)/MobileStudio-ipa.zip")!
+        downloadSources(for: build) { sources in
+            self.download(build, from: sources, account, certificate, progress: progress, completion: completion)
+        }
+    }
+
+    /// Where `build` can be downloaded from, best first: the "latest-build" pre-release on GitHub
+    /// (when it's this build: its notes name the commit), then nightly.link, which serves a public
+    /// repository's Actions artifacts without a GitHub sign-in but can be down.
+    private func downloadSources(for build: Build, completion: @escaping ([URL]) -> Void) {
+        let nightly = URL(string: "https://nightly.link/\(Self.repository)/actions/runs/\(build.run)/MobileStudio-ipa.zip")!
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(Self.repository)/releases/tags/latest-build")!, timeoutInterval: 20)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            let release = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            let notes = release?["body"] as? String ?? ""
+            let asset = (release?["assets"] as? [[String: Any]])?.first { $0["name"] as? String == "MobileStudio.ipa" && $0["state"] as? String == "uploaded" }
+            let github = asset.flatMap { $0["browser_download_url"] as? String }.flatMap(URL.init(string:))
+            DispatchQueue.main.async {
+                completion(notes.contains("Commit: \(build.commit)") && github != nil ? [github!, nightly] : [nightly])
+            }
+        }.resume()
+    }
+
+    /// Downloads from the first source that works, then installs.
+    private func download(_ build: Build, from sources: [URL], _ account: Account, _ certificate: (p12: Data, password: String),
+                          progress: @escaping (String, Double) -> Void, completion: @escaping (Result<Void, LeaseError>) -> Void) {
+        guard let url = sources.first else { return finish(.failure(LeaseError("The build couldn't be downloaded.")), completion) }
         let download = Downloader(progress: { fraction in progress("Downloading", fraction) }) { file, error in
             guard let file else {
+                if sources.count > 1 { return DispatchQueue.main.async { self.download(build, from: Array(sources.dropFirst()), account, certificate, progress: progress, completion: completion) } }
                 return self.finish(.failure(LeaseError(error ?? "The build couldn't be downloaded.")), completion)
             }
             self.downloaded = (build.run, file)
@@ -592,7 +618,7 @@ private final class Downloader: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         if let response = downloadTask.response as? HTTPURLResponse, response.statusCode != 200 {
-            return finish(nil, "GitHub answered \(response.statusCode) for the build.")
+            return finish(nil, "\(downloadTask.originalRequest?.url?.host ?? "GitHub") answered \(response.statusCode) for the build.")
         }
         let kept = FileManager.default.temporaryDirectory.appendingPathComponent("MobileStudio-update.zip")
         try? FileManager.default.removeItem(at: kept)
