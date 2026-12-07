@@ -4,6 +4,7 @@
 
 ### Keep Installed
 - **A signing certificate that's gone from the Keychain no longer shows as imported.** Reinstalling Mobile Studio can clear the Keychain while settings stay, so Settings showed a team but Update to Latest Build said to import the certificate. Settings now says Import Again…, and the update error explains it, with an Import Certificate… button.
+- **Importing a certificate after closing the pairing file picker works**: a picked file is now told apart by what's in it, so it's no longer taken for a pairing file ("That isn't a pairing file").
 
 ## 0.4.1
 

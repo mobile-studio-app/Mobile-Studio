@@ -888,9 +888,14 @@ final class SettingsViewController: UITableViewController {
         present(picker, animated: true)
     }
 
+    /// A picked file: a pairing file (a plist) or a certificate (a .p12), told apart by what's in
+    /// it, so a picker that closed without saying (swiped away) can't leave the next pick as the
+    /// wrong kind.
     fileprivate func importPicked(_ data: Data) {
-        guard pickingPairingFile else { return importCertificate(data) }
         pickingPairingFile = false
+        let isPlist = data.starts(with: Data("bplist".utf8))
+            || String(decoding: data.prefix(64), as: UTF8.self).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "{FEFF}"))).hasPrefix("<?xml")
+        guard isPlist else { return importCertificate(data) }
         do {
             try LeaseService.shared.importPairingFile(data)
         } catch {
