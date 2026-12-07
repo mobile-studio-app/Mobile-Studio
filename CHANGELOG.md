@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Chat
+- **The agent says what it's doing before it answers**: "Loading the model…", then "Reading… 40%" while a phone model reads a long prompt, instead of a bare "Thinking…" that looked stuck.
+- **Scrolling the Chat while it answers works**: scroll up to read and it stays where you are; scroll back to the end (or send a message) and it follows the answer again.
+
 ## 0.4.0
 
 ### Keep Installed

@@ -32,6 +32,8 @@ const requests = new Map();          // request id → { resolve, onText }
 let nextId = 1;
 let frame = 0;
 let liveText = null;                 // the answer being written, for the pending bubble
+let liveStatus = '';                 // before it starts: what the model is doing (loading, reading the prompt)
+let following = true;                // the log keeps to its end (the user hasn't scrolled up from it)
 
 const MAX_STEPS = 50;
 const MAX_REPEATS = 3;           // the same tool call again this many times: the agent is going in circles
@@ -256,21 +258,22 @@ function withoutThinking(text) {
 /** Asks the model; `onText` gets the answer as it's written. Resolves with { text, error, stopped,
  * promptTokens, dropped }: how long the prompt really was, and how many old turns didn't fit.
  * `stop`: texts the answer ends before (where a model starts writing a tool's results itself). */
-function ask(chat, { model, maxTokens, onText, contextSize, thinking = false, stop, onStart } = {}) {
+function ask(chat, { model, maxTokens, onText, onProgress, contextSize, thinking = false, stop, onStart } = {}) {
   const id = 'c' + nextId++;
   if (onStart) onStart(id);
   return new Promise((resolve) => {
-    requests.set(id, { resolve, onText });
+    requests.set(id, { resolve, onText, onProgress });
     api.native({ cmd: 'aiChat', id, messages: chat, model: model || undefined, maxTokens: maxTokens || 1536, contextSize: contextSize || settings.contextSize, thinking, stop })
       .catch((e) => { requests.delete(id); resolve({ error: String(e && e.message ? e.message : e) }); });
   });
 }
 
-/** Events from the app: an answer so far, and its end. */
+/** Events from the app: what the model is doing before it writes, an answer so far, and its end. */
 export function chatEvent(name, payload) {
   const request = payload && requests.get(payload.id);
   if (!request) return;
   if (name === 'aiChatText') { if (request.onText) request.onText(payload.text || ''); return; }
+  if (name === 'aiChatProgress') { if (request.onProgress) request.onProgress(payload); return; }
   if (name === 'aiChatDone') {
     requests.delete(payload.id);
     request.resolve({ text: payload.text || '', error: payload.error, promptTokens: payload.promptTokens, dropped: payload.dropped || 0 });
@@ -1033,6 +1036,7 @@ async function send() {
   for (const m of messages) if (m.kind !== 'summary') m.keep = false;
   requestStart = messages.length;
   messages.push({ role: 'user', content: context ? `${context}\n${text}` : text, shown: text, keep: true });
+  following = true;
   render();
   busy = true;
   stopped = false;
@@ -1052,10 +1056,12 @@ async function send() {
         if (!(canAgent() && await pageOut(overflowed))) await compact('auto');
       }
       liveText = '';
+      liveStatus = '';
       render();
       const chat = forModel();
       const maxTokens = answerTokens();
-      const reply = await ask(chat, { maxTokens, thinking: thinkingOn(), stop: canAgent() ? STOP_AT : undefined, onText: (t) => { liveText = t; scheduleLive(); } });
+      const reply = await ask(chat, { maxTokens, thinking: thinkingOn(), stop: canAgent() ? STOP_AT : undefined, onText: (t) => { liveText = t; scheduleLive(); },
+        onProgress: (p) => { liveStatus = progressText(p); scheduleLive(); } });
       liveText = null;
       if (reply.error) { messages.push({ role: 'assistant', content: '', shown: reply.error, kind: 'error' }); break; }
       if (reply.promptTokens) {
@@ -1251,7 +1257,7 @@ async function undoChange(card, files) {
   }
   redrawCard(card);
   saveChat();
-  if (asked) scrollToEnd();
+  if (asked) scrollToEnd(true);
 }
 
 // MARK: - Saved chats
@@ -1599,6 +1605,8 @@ function build() {
 
   const log = element('div', 'chat-log');
   log.id = 'chat-log';
+  // Scrolling up stops the log following the answer; scrolling back to the end starts it again.
+  log.addEventListener('scroll', () => { following = log.scrollHeight - log.scrollTop - log.clientHeight < 48; }, { passive: true });
   log.addEventListener('click', (e) => {
     const link = e.target.closest('a[href]');
     if (link) {
@@ -2067,9 +2075,23 @@ function notice(text) {
   scrollToEnd();
 }
 
-function scrollToEnd() {
+/** Keeps the log at its end, unless the user has scrolled up to read (`force`: their own action). */
+function scrollToEnd(force = false) {
   const log = $('chat-log');
-  if (log) log.scrollTop = log.scrollHeight;
+  if (!log || !(following || force)) return;
+  following = true;
+  log.scrollTop = log.scrollHeight;
+}
+
+/** The pending answer before its first words: what the model is doing. */
+function progressText(p) {
+  if (p.phase === 'loading') return 'Loading the model…';
+  if (p.phase === 'reading' && p.total > 0) return `Reading… ${Math.min(99, Math.floor(100 * p.read / p.total))}%`;
+  return '';
+}
+
+function waitingHTML() {
+  return `<span class="chat-typing">${liveStatus || 'Thinking…'}</span>`;
 }
 
 function render() {
@@ -2099,12 +2121,14 @@ function render() {
   if (liveText != null) {
     const pending = bubble({ role: 'assistant', shown: liveText });
     pending.classList.add('pending');
-    if (!liveText) pending.querySelector('.chat-body').innerHTML = '<span class="chat-typing">Thinking…</span>';
+    if (!liveText) pending.querySelector('.chat-body').innerHTML = waitingHTML();
     pending.id = 'chat-live';
     children.push(pending);
   }
+  // Drawn again: where the user had scrolled to stays put.
+  const top = log.scrollTop;
   log.replaceChildren(...children);
-  scrollToEnd();
+  if (following) scrollToEnd(); else log.scrollTop = top;
   updateMeter();
 }
 
@@ -2115,7 +2139,7 @@ function scheduleLive() {
     const el = document.getElementById('chat-live');
     if (!el || liveText == null) return render();
     const body = el.querySelector('.chat-body');
-    body.innerHTML = liveText ? renderAnswer(liveText) : '<span class="chat-typing">Thinking…</span>';
+    body.innerHTML = liveText ? renderAnswer(liveText) : waitingHTML();
     scrollToEnd();
   });
 }

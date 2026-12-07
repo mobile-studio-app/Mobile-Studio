@@ -21,6 +21,12 @@ struct ChatReply {
     var dropped = 0
 }
 
+/// What an on-device model is doing before it writes: loading, then reading the prompt (tokens).
+enum ChatProgress {
+    case loading
+    case reading(read: Int, of: Int)
+}
+
 /// The Chat panel's conversations and its agent's subagents, with Apple Intelligence or a model
 /// of a tier (AITier), which run on the device; or a cloud model the user set up
 /// with their own key (CloudChat), the one case where the conversation leaves the device.
@@ -174,8 +180,10 @@ final class AIChatService {
     /// `thinking`: Think is on (a reasoning model samples as its makers suggest for that).
     /// `stop`: the answer ends before any of these (where the agent's model starts writing a tool's
     /// results itself, which come from the app).
+    /// `onProgress`: before an on-device model writes, what it's doing (loading, then reading the prompt).
     func respond(id: String, choice: AIModelChoice? = nil, contextSize: Int? = nil, _ messages: [ChatMessage], maxTokens: Int = 1536,
                  thinking: Bool = false, stop: [String] = [], onText: @escaping (String) -> Void,
+                 onProgress: ((ChatProgress) -> Void)? = nil,
                  completion: @escaping (Result<ChatReply, Error>) -> Void) {
         cancel(id)
         let choice = choice ?? AppSettings.shared.chatModel
@@ -228,6 +236,8 @@ final class AIChatService {
         cancels[id] = cancel
         engine.respond(messages, maxTokens: maxTokens, thinking: thinking, stop: stop, cancel: cancel, onText: { text in
             DispatchQueue.main.async { if !cancel.isCancelled { onText(text) } }
+        }, onProgress: { progress in
+            DispatchQueue.main.async { if !cancel.isCancelled { onProgress?(progress) } }
         }, completion: { [weak self] result in
             DispatchQueue.main.async {
                 if self?.cancels[id] === cancel { self?.cancels[id] = nil }
@@ -494,9 +504,11 @@ final class LlamaChatEngine {
     }
 
     func respond(_ messages: [ChatMessage], maxTokens: Int, thinking: Bool = false, stop: [String] = [], cancel: CompletionCancel,
-                 onText: @escaping (String) -> Void, completion: @escaping (Result<ChatReply, Error>) -> Void) {
+                 onText: @escaping (String) -> Void, onProgress: @escaping (ChatProgress) -> Void = { _ in },
+                 completion: @escaping (Result<ChatReply, Error>) -> Void) {
         queue.async {
-            completion(Result { try self.generate(messages, maxTokens: maxTokens, thinking: thinking, stop: stop, cancel: cancel, onText: onText) })
+            completion(Result { try self.generate(messages, maxTokens: maxTokens, thinking: thinking, stop: stop, cancel: cancel,
+                                                  onText: onText, onProgress: onProgress) })
         }
     }
 
@@ -688,7 +700,8 @@ final class LlamaChatEngine {
     // MARK: - Generation
 
     private func generate(_ messages: [ChatMessage], maxTokens: Int, thinking: Bool, stop: [String], cancel: CompletionCancel,
-                          onText: (String) -> Void) throws -> ChatReply {
+                          onText: (String) -> Void, onProgress: (ChatProgress) -> Void) throws -> ChatReply {
+        if context == nil { onProgress(.loading) }
         try loadIfNeeded()
         guard let ctx = context, let vocab else { throw Self.error("\(model.name) isn't loaded.") }
         if cancel.isCancelled { return ChatReply(text: "") }
@@ -757,7 +770,10 @@ final class LlamaChatEngine {
             }
         }
         var index = common
+        // A long prompt takes a while on a phone: say how far it's got (when there's more than a batch).
+        let reading = prompt.count - common > 512
         while index < prompt.count {
+            if reading { onProgress(.reading(read: index - common, of: prompt.count - common)) }
             let count = min(512, prompt.count - index)
             var chunk = Array(prompt[index..<(index + count)])
             let rc = chunk.withUnsafeMutableBufferPointer { llama_decode(ctx, llama_batch_get_one($0.baseAddress, Int32(count))) }

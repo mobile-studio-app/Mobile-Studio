@@ -508,6 +508,11 @@ final class EditorWebView: NSObject, WKScriptMessageHandlerWithReply {
                                              thinking: body["thinking"] as? Bool ?? false, stop: body["stop"] as? [String] ?? [],
                                              onText: { [weak self] text in
                     self?.emit("aiChatText", ["id": id, "text": text])
+                }, onProgress: { [weak self] progress in
+                    switch progress {
+                    case .loading: self?.emit("aiChatProgress", ["id": id, "phase": "loading"])
+                    case .reading(let read, let total): self?.emit("aiChatProgress", ["id": id, "phase": "reading", "read": read, "total": total])
+                    }
                 }, completion: { [weak self] result in
                     switch result {
                     case .success(let reply):

@@ -813,7 +813,7 @@ window.duocode = {
     if (name === 'jumpToLine' && payload?.file) jumpToLine(payload.file, payload.line || 1);
     if (name === 'reveal' && payload?.file) reveal(payload.file, payload.line || 1, payload.column || 0, payload.length || 0);
     if (name === 'openDiff' && payload?.path) openDiff(payload);
-    if (name === 'aiChatText' || name === 'aiChatDone') chatEvent(name, payload);
+    if (name === 'aiChatText' || name === 'aiChatProgress' || name === 'aiChatDone') chatEvent(name, payload);
     if (name === 'fileIconsChanged') refreshFileIcons();
     if (name === 'key' && payload?.name) barKey(payload.name);
     if (name === 'saveAll') save();
