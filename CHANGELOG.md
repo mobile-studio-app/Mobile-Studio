@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 ### Chat
 - **The agent says what it's doing before it answers**: "Loading the model…", then "Reading… 40%" while a phone model reads a long prompt, instead of a bare "Thinking…" that looked stuck.
