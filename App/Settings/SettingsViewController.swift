@@ -894,7 +894,7 @@ final class SettingsViewController: UITableViewController {
     fileprivate func importPicked(_ data: Data) {
         pickingPairingFile = false
         let isPlist = data.starts(with: Data("bplist".utf8))
-            || String(decoding: data.prefix(64), as: UTF8.self).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "{FEFF}"))).hasPrefix("<?xml")
+            || String(decoding: data.prefix(64), as: UTF8.self).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))).hasPrefix("<?xml")
         guard isPlist else { return importCertificate(data) }
         do {
             try LeaseService.shared.importPairingFile(data)
