@@ -58,6 +58,11 @@ final class OtherAppsViewController: UITableViewController, UIDocumentPickerDele
             of them, signed with your certificate, from an .ipa in Files or a GitHub repository's Actions builds \
             (signed in to GitHub in Source Control for private ones). Needs LocalDevVPN on, like Keep Installed. \
             A free Apple ID can have 3 sideloaded apps at once (Mobile Studio is one) and make 10 app IDs a week.
+
+            Launch with JIT starts the app under the phone's debugger so it can compile code as it runs \
+            (Java Minecraft in Amethyst, emulators). The first time, it downloads and installs Apple's developer \
+            tools. On iOS 26 and later the app asks Mobile Studio for memory while it runs, so Mobile Studio \
+            stays connected in the background (playing silence) until the app says it's done.
             """
     }
 
@@ -70,7 +75,7 @@ final class OtherAppsViewController: UITableViewController, UIDocumentPickerDele
             content.text = app.name
             var details: [String] = []
             if !app.version.isEmpty { details.append(app.version) }
-            if let busy = service.activity[app.bundleId] {
+            if let busy = jitStatus[app.bundleId] ?? service.activity[app.bundleId] {
                 details.append(busy)
                 content.secondaryTextProperties.color = .secondaryLabel
             } else if let expires = app.expires {
@@ -99,8 +104,9 @@ final class OtherAppsViewController: UITableViewController, UIDocumentPickerDele
             return indexPath.row == 0 ? pickIPA(for: nil) : askRepository(for: nil)
         }
         let app = service.apps[indexPath.row]
-        guard service.activity[app.bundleId] == nil else { return }
+        guard service.activity[app.bundleId] == nil, jitStatus[app.bundleId] == nil else { return }
         let sheet = UIAlertController(title: app.name, message: app.bundleId, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "Launch with JIT", style: .default) { [weak self] _ in self?.launchWithJIT(app) })
         sheet.addAction(UIAlertAction(title: "Renew Now", style: .default) { [weak self] _ in self?.renew(app) })
         if let repository = app.repository {
             sheet.addAction(UIAlertAction(title: "Update from \(repository)", style: .default) { [weak self] _ in self?.checkGitHub(repository, for: app) })
@@ -124,6 +130,19 @@ final class OtherAppsViewController: UITableViewController, UIDocumentPickerDele
             case .failure(let error): self?.showMessage("Couldn't Renew", error.message)
             }
         }
+    }
+
+    /// Status under the app while it's launched with JIT (not kept: the session ends with it).
+    private var jitStatus: [String: String] = [:] { didSet { reload() } }
+
+    private func launchWithJIT(_ app: OtherApps.App) {
+        jitStatus[app.bundleId] = "Starting…"
+        JITLauncher.shared.launch(app.bundleId, progress: { [weak self] text in
+            self?.jitStatus[app.bundleId] = text
+        }, completion: { [weak self] result in
+            self?.jitStatus[app.bundleId] = nil
+            if case .failure(let error) = result { self?.showMessage("Couldn't Launch with JIT", error.message) }
+        })
     }
 
     private func pickIPA(for app: OtherApps.App?) {

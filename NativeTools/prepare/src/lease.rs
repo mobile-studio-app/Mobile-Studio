@@ -34,7 +34,7 @@ use plume_utils::{Bundle, PlistInfoTrait, Signer, SignerMode, SignerOptions};
 pub type Callback = extern "C" fn(context: *mut c_void, event: *const c_char, reply: *mut c_char, capacity: usize) -> i32;
 
 #[derive(Clone, Copy)]
-struct Asker {
+pub(crate) struct Asker {
     callback: Option<Callback>,
     context: *mut c_void,
 }
@@ -55,16 +55,16 @@ impl Asker {
         Some(String::from_utf8_lossy(&reply[..end]).trim().to_string())
     }
 
-    fn tell(&self, event: Value) {
+    pub(crate) fn tell(&self, event: Value) {
         let _ = self.ask(event);
     }
 }
 
-fn text(request: &Value, key: &str) -> String {
+pub(crate) fn text(request: &Value, key: &str) -> String {
     request.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-fn required(request: &Value, key: &str) -> Result<String, String> {
+pub(crate) fn required(request: &Value, key: &str) -> Result<String, String> {
     let value = text(request, key);
     if value.is_empty() { Err(format!("{key} is missing")) } else { Ok(value) }
 }
@@ -271,7 +271,7 @@ async fn profile(request: &Value) -> Result<Value, String> {
 // MARK: - The phone's own services
 
 /// Opens the encrypted tunnel to the phone's services through the loopback VPN.
-async fn tunnel(request: &Value) -> Result<(AdapterHandle, RsdHandshake), String> {
+pub(crate) async fn tunnel(request: &Value) -> Result<(AdapterHandle, RsdHandshake), String> {
     let pairing_path = required(request, "pairing")?;
     let bytes = std::fs::read(&pairing_path).map_err(|e| format!("The pairing file couldn't be read: {e}"))?;
     let mut pairing = RpPairingFile::from_bytes(&bytes)
@@ -285,8 +285,8 @@ async fn tunnel(request: &Value) -> Result<(AdapterHandle, RsdHandshake), String
     let stream = tokio::time::timeout(Duration::from_secs(6), tokio::net::TcpStream::connect(target)).await
         .map_err(|_| not_reached("timed out".into()))?
         .map_err(|e| not_reached(e.to_string()))?;
-    let mut client = RemotePairingClient::new(RpPairingSocket::new(stream), &host, &mut pairing);
-    tokio::time::timeout(Duration::from_secs(20), client.connect(|_: u8| async { String::new() }, 0u8)).await
+    let mut client = RemotePairingClient::new(RpPairingSocket::new(stream), &host);
+    tokio::time::timeout(Duration::from_secs(20), client.connect(&mut pairing, || async { String::new() })).await
         .map_err(|_| "The phone didn't answer the pairing check.".to_string())?
         .map_err(|e| format!("The phone didn't accept the pairing file ({e}). Make a new one."))?;
 
@@ -469,6 +469,7 @@ async fn run(request: Value, asker: Asker) -> Result<Value, String> {
         "installProfile" => install_profile(&request).await,
         "update" => update(&request, asker).await,
         "listApps" => list_apps(&request).await,
+        "launchJIT" => crate::jit::launch(&request, asker).await,
         "unpack" => unpack(&request),
         "readProfile" => read_profile(&request),
         other => Err(format!("Unknown operation {other}")),

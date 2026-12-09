@@ -3,6 +3,7 @@
 //! development certificate. iOS loads code signed by the team that signed the app, so this
 //! needs no JIT, no debugger and no VPN.
 
+pub mod jit;
 pub mod lease;
 pub mod macho;
 

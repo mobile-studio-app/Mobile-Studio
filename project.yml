@@ -113,6 +113,8 @@ targets:
         # Keep Installed renews in the background while LocalDevVPN is on.
         UIBackgroundModes:
           - fetch
+          # Launch with JIT stays connected to the app it launched while that app is in front.
+          - audio
         BGTaskSchedulerPermittedIdentifiers:
           - com.duocode.ide.lease-renew
         # The commit a CI build was made from (MS_BUILD_COMMIT), to tell when there's a newer one.
