@@ -252,7 +252,8 @@ async fn profile(request: &Value) -> Result<Value, String> {
     let app_id = match session.qh_get_app_id(&team, &bundle_id).await.map_err(|e| e.to_string())? {
         Some(id) => id,
         None => {
-            session.qh_ensure_app_id(&team, &"Mobile Studio".to_string(), &bundle_id).await.map_err(|e| e.to_string())?;
+            let name = { let n = text(request, "name"); if n.is_empty() { "Mobile Studio".to_string() } else { n } };
+            session.qh_ensure_app_id(&team, &name, &bundle_id).await.map_err(|e| e.to_string())?;
             session.qh_get_app_id(&team, &bundle_id).await.map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Apple has no app ID {bundle_id}."))?
         }
@@ -324,14 +325,64 @@ async fn install_profile(request: &Value) -> Result<Value, String> {
     Ok(json!({}))
 }
 
-// MARK: - Updating itself
+// MARK: - Other apps
 
-/// Signs a build of Mobile Studio (an unpacked .app) as this copy is signed, with the user's
-/// certificate and a fresh profile, and installs it over this copy. iOS closes the app to
-/// finish installing.
+/// The apps on the phone signed by this team (sideloaded with this Apple ID), with when their
+/// profiles run out and the bundle IDs those profiles are for (the app's and its extensions').
+async fn list_apps(request: &Value) -> Result<Value, String> {
+    let team = text(request, "team");
+    let (mut adapter, mut handshake) = tunnel(request).await?;
+    let mut misagent = idevice::misagent::MisagentClient::connect_rsd(&mut adapter, &mut handshake).await
+        .map_err(|e| format!("The phone's profile service couldn't be reached: {e}"))?;
+    let profiles = misagent.copy_all().await.map_err(|e| format!("The phone's profiles couldn't be read: {e}"))?;
+    // (bundle ID, expiry) of each of this team's profiles.
+    let mut profiled: Vec<(String, String)> = Vec::new();
+    for data in profiles {
+        let Ok(profile) = MobileProvision::load_with_bytes(data) else { continue };
+        let profile_team = profile.entitlements().get("com.apple.developer.team-identifier").and_then(|v| v.as_string()).unwrap_or("");
+        if !team.is_empty() && profile_team != team { continue; }
+        if let Some(id) = profile.bundle_id() {
+            profiled.push((id, profile.expiration_date().to_xml_format()));
+        }
+    }
+    let mut proxy = idevice::installation_proxy::InstallationProxyClient::connect_rsd(&mut adapter, &mut handshake).await
+        .map_err(|e| format!("The phone's app list couldn't be reached: {e}"))?;
+    let installed = proxy.get_apps(Some("User"), None).await.map_err(|e| format!("The phone's apps couldn't be listed: {e}"))?;
+    let mut apps = Vec::new();
+    for (bundle_id, info) in installed {
+        let field = |key: &str| info.as_dictionary().and_then(|d| d.get(key)).and_then(|v| v.as_string()).unwrap_or("").to_string();
+        let extension_prefix = format!("{bundle_id}.");
+        let mine: Vec<&(String, String)> = profiled.iter()
+            .filter(|(id, _)| *id == bundle_id || id.starts_with(&extension_prefix))
+            .collect();
+        // The app's own profile: one signed by this team means it was sideloaded with it.
+        let Some(expires) = mine.iter().filter(|(id, _)| *id == bundle_id).map(|(_, e)| e.clone()).max() else { continue };
+        let mut ids: Vec<String> = mine.iter().map(|(id, _)| id.clone()).collect();
+        ids.sort();
+        ids.dedup();
+        let mut name = field("CFBundleDisplayName");
+        if name.is_empty() { name = field("CFBundleName"); }
+        if name.is_empty() { name = bundle_id.clone(); }
+        apps.push(json!({
+            "bundleId": bundle_id,
+            "name": name,
+            "version": field("CFBundleShortVersionString"),
+            "expires": expires,
+            "profileIds": ids,
+        }));
+    }
+    Ok(json!({ "apps": apps }))
+}
+
+// MARK: - Installing
+
+/// Signs an app (an unpacked .app) with the user's certificate and fresh profiles, and installs
+/// it. With `bundleId`, it's signed as that app and replaces it (Mobile Studio updating itself, or
+/// a new build of an app that's already on the phone; iOS closes the app it replaces). Without,
+/// it gets its own ID with the team's on the end, as Impactor does, and is installed as a new app.
 async fn update(request: &Value, asker: Asker) -> Result<Value, String> {
     let app = PathBuf::from(required(request, "app")?);
-    let bundle_id = required(request, "bundleId")?;
+    let bundle_id = text(request, "bundleId");
     let p12 = base64::engine::general_purpose::STANDARD.decode(required(request, "p12")?)
         .map_err(|e| format!("The certificate is damaged: {e}"))?;
     let password = text(request, "password");
@@ -352,11 +403,13 @@ async fn update(request: &Value, asker: Asker) -> Result<Value, String> {
         new: false,
     };
     let bundle = Bundle::new(app.clone()).map_err(|e| format!("The new build couldn't be read: {e}"))?;
-    let options = SignerOptions { mode: SignerMode::Pem, custom_identifier: Some(bundle_id.clone()), ..Default::default() };
+    let custom_identifier = if bundle_id.is_empty() { None } else { Some(bundle_id.clone()) };
+    let options = SignerOptions { mode: SignerMode::Pem, custom_identifier, ..Default::default() };
     let mut signer = Signer::new(Some(identity), options);
     signer.modify_bundle(&bundle, &Some(team.clone())).await.map_err(|e| format!("The new build couldn't be prepared: {e}"))?;
     let bundle = Bundle::new(app.clone()).map_err(|e| format!("The new build couldn't be read: {e}"))?;
-    if bundle.get_bundle_identifier().as_deref() != Some(bundle_id.as_str()) {
+    let signed_id = bundle.get_bundle_identifier().unwrap_or_default();
+    if !bundle_id.is_empty() && signed_id != bundle_id {
         return Err(format!("The new build's bundle ID isn't {bundle_id}."));
     }
     signer.register_bundle(&bundle, &session, &team, true).await.map_err(|e| format!("Apple didn't give a profile for the new build: {e}"))?;
@@ -369,7 +422,7 @@ async fn update(request: &Value, asker: Asker) -> Result<Value, String> {
     };
     idevice::utils::installation::upgrade_package_with_callback_rsd(&mut adapter, &mut handshake, &app, None, progress, asker).await
         .map_err(|e| format!("The phone didn't install the new build: {e}"))?;
-    Ok(json!({}))
+    Ok(json!({ "bundleId": signed_id }))
 }
 
 /// Unpacks an .ipa into `into` and returns the .app inside it.
@@ -415,6 +468,7 @@ async fn run(request: Value, asker: Asker) -> Result<Value, String> {
         "probe" => probe(&request).await,
         "installProfile" => install_profile(&request).await,
         "update" => update(&request, asker).await,
+        "listApps" => list_apps(&request).await,
         "unpack" => unpack(&request),
         "readProfile" => read_profile(&request),
         other => Err(format!("Unknown operation {other}")),

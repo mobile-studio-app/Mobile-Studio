@@ -49,7 +49,7 @@ final class LeaseService {
         set { UserDefaults.standard.set(newValue, forKey: "lease.lastOutcome"); changed() }
     }
 
-    private let queue = DispatchQueue(label: "com.duocode.lease", qos: .userInitiated)
+    let queue = DispatchQueue(label: "com.duocode.lease", qos: .userInitiated)
     private var lastAutomaticTry: Date?
 
     private init() {}
@@ -158,7 +158,7 @@ final class LeaseService {
 
     // MARK: - Pairing file
 
-    private var leaseDirectory: URL {
+    var leaseDirectory: URL {
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Lease", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
@@ -460,7 +460,7 @@ final class LeaseService {
 
     // MARK: - Calling into Rust
 
-    private func appleRequest(_ account: Account, _ fields: [String: Any]) -> [String: Any] {
+    func appleRequest(_ account: Account, _ fields: [String: Any]) -> [String: Any] {
         var request = fields
         request["adsid"] = account.adsid
         request["token"] = account.token
@@ -469,7 +469,7 @@ final class LeaseService {
         return request
     }
 
-    private func phoneRequest() -> [String: Any] {
+    func phoneRequest() -> [String: Any] {
         ["pairing": pairingURL.path, "address": "10.7.0.1", "port": Int(RemotePairingPort.find()), "hostname": "Mobile Studio"]
     }
 
@@ -490,7 +490,7 @@ final class LeaseService {
     }
 
     /// Runs one request in Rust (blocking: on the lease queue).
-    private func call(_ request: [String: Any], events: (([String: Any]) -> String?)? = nil) -> [String: Any] {
+    func call(_ request: [String: Any], events: (([String: Any]) -> String?)? = nil) -> [String: Any] {
         guard let data = try? JSONSerialization.data(withJSONObject: request), let text = String(data: data, encoding: .utf8) else {
             return ["error": "Bad request"]
         }
@@ -588,12 +588,20 @@ enum RemotePairingPort {
 }
 
 /// Downloads a file with progress (URLSession's async download has no progress callback).
-private final class Downloader: NSObject, URLSessionDownloadDelegate {
+final class Downloader: NSObject, URLSessionDownloadDelegate {
     private let progress: (Double) -> Void
     private let done: (URL?, String?) -> Void
     private var session: URLSession?
+    /// Sent with the first request only (a GitHub token): a redirect elsewhere (GitHub's artifact
+    /// storage) goes without them.
+    private let headers: [String: String]
+    /// Where the download is kept, in the temporary folder.
+    private let fileName: String
 
-    init(progress: @escaping (Double) -> Void, done: @escaping (URL?, String?) -> Void) {
+    init(headers: [String: String] = [:], fileName: String = "MobileStudio-update.zip",
+         progress: @escaping (Double) -> Void, done: @escaping (URL?, String?) -> Void) {
+        self.headers = headers
+        self.fileName = fileName
         self.progress = progress
         self.done = done
     }
@@ -606,7 +614,17 @@ private final class Downloader: NSObject, URLSessionDownloadDelegate {
         let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
         self.session = session   // the session keeps its delegate (self) until it's invalidated
         tries += 1
-        session.downloadTask(with: url).resume()
+        var request = URLRequest(url: url)
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
+        session.downloadTask(with: request).resume()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard request.url?.host != url?.host else { return completionHandler(request) }
+        var stripped = request
+        for field in headers.keys { stripped.setValue(nil, forHTTPHeaderField: field) }
+        completionHandler(stripped)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
@@ -620,7 +638,7 @@ private final class Downloader: NSObject, URLSessionDownloadDelegate {
         if let response = downloadTask.response as? HTTPURLResponse, response.statusCode != 200 {
             return finish(nil, "\(downloadTask.originalRequest?.url?.host ?? "GitHub") answered \(response.statusCode) for the build.")
         }
-        let kept = FileManager.default.temporaryDirectory.appendingPathComponent("MobileStudio-update.zip")
+        let kept = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: kept)
         do {
             try FileManager.default.moveItem(at: location, to: kept)

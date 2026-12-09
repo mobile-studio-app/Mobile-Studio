@@ -50,7 +50,7 @@ final class SettingsViewController: UITableViewController {
             case .running: return ["LuaJIT JIT Compiler", "Running Games", "Programs from Extensions", "Signing Certificate"]
             case .sourceControl: return ["GitHub", "Sign in", "Smart Commit"]
             case .advanced: return ["settings.json", "keybindings.json", "Keyboard Shortcuts", "Diagnostics", "Crash Reports", "Logs", "Test Automation", "Pairing Code", "Developer"]
-            case .about: return ["Keep Installed", "Renew", "Expires", "Expiry", "Pairing File", "LocalDevVPN", "Apple ID", "Update to Latest Build", "Version", "Check for Updates", "What's New", "Runtimes", "Device Memory", "Licences"]
+            case .about: return ["Keep Installed", "Renew", "Expires", "Expiry", "Pairing File", "LocalDevVPN", "Apple ID", "Update to Latest Build", "Other Apps", "Playport", "Install IPA", "Version", "Check for Updates", "What's New", "Runtimes", "Device Memory", "Licences"]
             }
         }
     }
@@ -61,7 +61,7 @@ final class SettingsViewController: UITableViewController {
 
     /// Keep Installed's rows.
     private enum LeaseRow: Int, CaseIterable {
-        case expires, appleID, pairing, renew, update, automatic
+        case expires, appleID, pairing, renew, update, otherApps, automatic
     }
 
     /// Posted to open a settings file (userInfo "path") in the editor.
@@ -281,7 +281,8 @@ final class SettingsViewController: UITableViewController {
                 with the Apple ID you sideloaded it with, and import a remote pairing (RPPairing) file made on a \
                 computer. Each time, turn on LocalDevVPN (from the App Store). Renew Automatically renews when under \
                 3 days are left, when you open Mobile Studio (or in the background while LocalDevVPN stays on), and \
-                reminds you before it runs out. Updating also needs the certificate in Running › Programs from Extensions.
+                reminds you before it runs out. Updating also needs the certificate in Running › Programs from Extensions. \
+                Other Apps does the same for other apps sideloaded with this Apple ID.
                 """
             if let outcome = LeaseService.shared.lastOutcome { text += "\n\nLast: \(outcome)" }
             return text
@@ -734,6 +735,11 @@ final class SettingsViewController: UITableViewController {
             content.text = "Update to Latest Build"
             content.textProperties.color = busy ? .secondaryLabel : .tintColor
             content.secondaryText = leaseUpdateStatus
+        case .otherApps:
+            content.text = "Other Apps"
+            let count = OtherApps.shared.apps.count
+            content.secondaryText = count == 0 ? nil : "\(count)"
+            cell.accessoryType = .disclosureIndicator
         case .automatic:
             content.text = "Renew Automatically"
             cell.selectionStyle = .none
@@ -753,10 +759,12 @@ final class SettingsViewController: UITableViewController {
 
     private func leaseTapped(_ row: LeaseRow, at indexPath: IndexPath) {
         let lease = LeaseService.shared
-        guard lease.activity == nil || row == .expires || row == .automatic else { return }
+        guard lease.activity == nil || row == .expires || row == .automatic || row == .otherApps else { return }
         switch row {
         case .expires, .automatic:
             break
+        case .otherApps:
+            navigationController?.pushViewController(OtherAppsViewController(), animated: true)
         case .appleID:
             if let account = lease.account {
                 let alert = UIAlertController(title: "Sign Out?", message: "\(account.email) won't be used to renew Mobile Studio any more.", preferredStyle: .alert)

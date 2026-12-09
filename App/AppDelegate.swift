@@ -161,6 +161,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     func sceneDidBecomeActive(_ scene: UIScene) {
         LeaseService.shared.adoptDroppedPairingFile()
         LeaseService.shared.renewIfDue()
+        OtherApps.shared.renewDue()
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
