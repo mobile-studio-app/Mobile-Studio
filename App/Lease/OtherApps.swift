@@ -31,6 +31,7 @@ final class OtherApps {
         let artifact: String
         let size: Int
         let download: URL
+        let artifactID: Int
     }
 
     /// The apps last seen on the phone (kept, so the list shows before the phone is reached).
@@ -222,30 +223,42 @@ final class OtherApps {
 
     // MARK: - GitHub builds
 
-    private func gitHubRequest(_ path: String) -> URLRequest? {
+    private func gitHubRequest(_ path: String, signedIn: Bool) -> URLRequest? {
         guard let url = URL(string: "https://api.github.com/" + path) else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        if let token = GitAccountManager.shared.token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if signedIn, let token = GitAccountManager.shared.token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         return request
     }
 
-    private func getJSON(_ path: String, completion: @escaping (Any?, Int, String?) -> Void) {
-        guard let request = gitHubRequest(path) else { return completion(nil, 0, "That isn't a GitHub repository.") }
+    /// Set when GitHub turned the Source Control sign-in down (401): it's expired or revoked.
+    private(set) var signInRefused = false
+
+    /// Asks GitHub with the Source Control sign-in, and without it when GitHub turns that down
+    /// (a public repository doesn't need it).
+    private func getJSON(_ path: String, signedIn: Bool = true, completion: @escaping (Any?, Int, String?) -> Void) {
+        guard let request = gitHubRequest(path, signedIn: signedIn) else { return completion(nil, 0, "That isn't a GitHub repository.") }
         URLSession.shared.dataTask(with: request) { data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401, signedIn, GitAccountManager.shared.token != nil {
+                self.signInRefused = true
+                return self.getJSON(path, signedIn: false, completion: completion)
+            }
             completion(data.flatMap { try? JSONSerialization.jsonObject(with: $0) }, status, error?.localizedDescription)
         }.resume()
     }
 
     /// The artifacts of `repository`'s newest successful Actions run that still has some.
     func latestBuilds(in repository: String, completion: @escaping (Result<[GitHubBuild], LeaseError>) -> Void) {
+        signInRefused = false
         let done = { (result: Result<[GitHubBuild], LeaseError>) in DispatchQueue.main.async { completion(result) } }
         getJSON("repos/\(repository)/actions/runs?status=success&exclude_pull_requests=true&per_page=10") { json, status, error in
             guard status == 200, let runs = (json as? [String: Any])?["workflow_runs"] as? [[String: Any]] else {
                 let signedIn = GitAccountManager.shared.token != nil
                 return done(.failure(LeaseError(status == 404
-                    ? "GitHub has no repository \(repository)" + (signedIn ? " that your account can see." : ". If it's private, sign in to GitHub in Settings › Source Control.")
+                    ? "GitHub has no repository \(repository)" + (signedIn && !self.signInRefused ? " that your account can see." : self.signInRefused
+                        ? ". If it's private: GitHub turned down your sign-in (it may have expired), so sign in again in Settings › Source Control."
+                        : ". If it's private, sign in to GitHub in Settings › Source Control.")
                     : "GitHub couldn't be asked about \(repository) (\(error ?? "status \(status)")).")))
             }
             self.artifacts(of: runs, in: repository, completion: done)
@@ -266,29 +279,33 @@ final class OtherApps {
                 guard let name = artifact["name"] as? String,
                       let url = (artifact["archive_download_url"] as? String).flatMap(URL.init(string:)) else { return nil }
                 return GitHubBuild(repository: repository, run: id, title: title, date: date, artifact: name,
-                                   size: artifact["size_in_bytes"] as? Int ?? 0, download: url)
+                                   size: artifact["size_in_bytes"] as? Int ?? 0, download: url, artifactID: artifact["id"] as? Int ?? 0)
             }))
         }
     }
 
-    /// Downloads a GitHub build (with the Source Control account, which private repositories
-    /// need: GitHub always wants a sign-in for artifacts) and installs it.
+    /// Where a build can be downloaded from, best first: GitHub with the Source Control sign-in
+    /// (GitHub wants one for any artifact; private repositories need it), then nightly.link,
+    /// which serves public repositories' artifacts without one.
+    private func sources(for build: GitHubBuild) -> [(url: URL, headers: [String: String])] {
+        var list: [(URL, [String: String])] = []
+        if let token = GitAccountManager.shared.token { list.append((build.download, ["Authorization": "Bearer \(token)"])) }
+        if build.artifactID > 0, let url = URL(string: "https://nightly.link/\(build.repository)/actions/artifacts/\(build.artifactID).zip") {
+            list.append((url, [:]))
+        }
+        return list
+    }
+
+    /// Downloads a GitHub build and installs it.
     func install(_ build: GitHubBuild, replacing app: App?, progress: @escaping (String) -> Void,
                  completion: @escaping (Result<String, LeaseError>) -> Void) {
         if let missing = missingSetup { return completion(.failure(LeaseError(missing))) }
-        guard let token = GitAccountManager.shared.token else {
-            return completion(.failure(LeaseError("GitHub only lets signed-in accounts download builds: sign in in Settings › Source Control.")))
-        }
         let key = app?.bundleId ?? ""
         setActivity("Downloading…", for: key)
-        let download = Downloader(headers: ["Authorization": "Bearer \(token)"], fileName: Self.downloadName, progress: { fraction in
-            let text = "Downloading \(Int(fraction * 100))%"
-            self.activity[key] = text
-            progress(text)
-        }) { file, error in
+        download(build, from: sources(for: build), errors: [], key: key, progress: progress) { file, error in
             guard let file else {
                 self.setActivity(nil, for: key)
-                return self.finish(.failure(LeaseError(error ?? "The build couldn't be downloaded.")), completion)
+                return self.finish(.failure(LeaseError(error)), completion)
             }
             DispatchQueue.main.async {
                 self.install(file, replacing: app, progress: progress) { result in
@@ -297,7 +314,31 @@ final class OtherApps {
                 }
             }
         }
-        download.start(build.download)
+    }
+
+    /// Tries each source in turn; the error, when none works, says what each one answered.
+    private func download(_ build: GitHubBuild, from sources: [(url: URL, headers: [String: String])], errors: [String], key: String,
+                          progress: @escaping (String) -> Void, done: @escaping (URL?, String) -> Void) {
+        guard let source = sources.first else {
+            let signIn = GitAccountManager.shared.token == nil
+                ? " If the repository is private, sign in to GitHub in Settings › Source Control."
+                : errors.contains(where: { $0.contains("401") })
+                    ? " GitHub turned down your sign-in (it may have expired): sign in again in Settings › Source Control."
+                    : ""
+            return done(nil, (errors.isEmpty ? "The build couldn't be downloaded." : errors.joined(separator: " ")) + signIn)
+        }
+        let download = Downloader(headers: source.headers, fileName: Self.downloadName, progress: { fraction in
+            let text = "Downloading \(Int(fraction * 100))%"
+            self.activity[key] = text
+            progress(text)
+        }) { file, error in
+            if let file { return done(file, "") }
+            DispatchQueue.main.async {
+                self.download(build, from: Array(sources.dropFirst()), errors: errors + [error ?? "\(source.url.host ?? "GitHub") didn't send the build."],
+                              key: key, progress: progress, done: done)
+            }
+        }
+        download.start(source.url)
     }
 
     /// Where a GitHub build is downloaded to (kept until it's installed).
